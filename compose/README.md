@@ -2,16 +2,40 @@
 
 Aquí viven los stacks Docker Compose que corren sobre las Seed VMs creadas en [`../bootstrap/`](../bootstrap/README.md).
 
-## URLs privadas (solo accesibles por Tailscale)
+## 0. Prerrequisitos verificados en Cloudflare e Infisical
 
-Cada subdominio apunta en Cloudflare DNS (`A`, **DNS only / nube gris**) a la IP Tailscale (`100.x.y.z`) de su VM. **Caddy** (`caddy-cloudflare`) obtiene certificados Let's Encrypt automáticamente mediante el desafío **DNS-01**, sin abrir ningún puerto en el router:
+### A. Token de API en Cloudflare (`homelab-opentofu`)
+**Para qué sirve:** permite a Caddy emitir certificados Let's Encrypt vía desafío **DNS-01** (sin abrir puertos) y a OpenTofu crear túneles y políticas Zero Trust automáticamente.
 
-| URL | VM / IP Tailscale | Contenedor destino | Rol |
-| --- | --- | --- | --- |
-| `https://infisical.kosmosys.work` | `infisical` (`100.108.131.71`) | `backend:8080` | Vault centralizado de secretos |
-| `https://gitlab.kosmosys.work` | `devops-core` (`100.83.196.69`) | `gitlab:80` | Repositorios GitOps, Registry (`:5050`), Git SSH (`:2222`) |
-| `https://jenkins.kosmosys.work` | `devops-core` (`100.83.196.69`) | `jenkins:8080` | Pipelines CI/CD y aprobaciones a Producción |
-| `https://grafana.kosmosys.work` | `devops-core` (`100.83.196.69`) | `grafana:3000` | Dashboards y logs vía Loki (`:3100`, retención 14 días) |
+En Cloudflare (**My Profile → API Tokens → Create Token → Start from scratch**), crear el token con dos políticas:
+1. **Account policy:**
+   - `Cloudflare Tunnel` → **Edit**
+   - `Access: Apps and Policies` → **Edit**
+2. **Zone policy** (zona `kosmosys.work`):
+   - `DNS` → **Edit**
+   - `Zone` → **Read**
+
+### B. Registros DNS privados en Cloudflare (`kosmosys.work` → DNS → Records)
+**Para qué sirven:** dan nombres limpios (`https://<app>.kosmosys.work`) que apuntan **solo a IPs de Tailscale (`100.x.y.z`)**, por lo que son inalcanzables desde internet.
+
+Crear 4 registros tipo **`A`** con **Proxy status = DNS only (nube gris apagada)**:
+
+| Nombre | Tipo | Destino (IP Tailscale) | Proxy | URL final |
+| --- | --- | --- | --- | --- |
+| `infisical` | `A` | `100.108.131.71` | DNS only | `https://infisical.kosmosys.work` |
+| `gitlab` | `A` | `100.83.196.69` | DNS only | `https://gitlab.kosmosys.work` |
+| `jenkins` | `A` | `100.83.196.69` | DNS only | `https://jenkins.kosmosys.work` |
+| `grafana` | `A` | `100.83.196.69` | DNS only | `https://grafana.kosmosys.work` |
+
+### C. Secretos base en Infisical (`platform-infra` → `Production`)
+**Para qué sirve:** centralizar las credenciales de infraestructura en el Vault (evitando archivos `.tfvars` locales después del Día 0).
+
+Una vez activo HTTPS en `https://infisical.kosmosys.work` *(el navegador exige HTTPS para `crypto.randomUUID()` al crear secretos)*:
+1. En **Secrets Management**, crear el proyecto **`platform-infra`**.
+2. En el entorno **`Production`**, guardar las 3 llaves:
+   - `CLOUDFLARE_API_TOKEN` (valor del token `homelab-opentofu`)
+   - `CLOUDFLARE_ACCOUNT_ID` (barra derecha en Cloudflare)
+   - `CLOUDFLARE_ZONE_ID` (barra derecha en Cloudflare, zona `kosmosys.work`)
 
 ---
 
@@ -19,7 +43,7 @@ Cada subdominio apunta en Cloudflare DNS (`A`, **DNS only / nube gris**) a la IP
 
 **Qué corre:** `infisical-caddy` (`:80`/`:443`), `infisical-backend` (`:8080`), `postgres:16-alpine` y `redis:7-alpine`.
 
-**Para qué sirve:** almacenar secretos por proyecto (`platform-infra`, apps, etc.) en `Prodsys`, aislado de `Gamesys`. El puerto `:8080` también queda disponible en LAN interna (`10.11.11.80:8080`) para que otras VMs puedan leer secretos.
+**Para qué sirve:** almacenar secretos por proyecto en `Prodsys`, aislado de `Gamesys`. El puerto `:8080` también queda disponible en LAN interna (`10.11.11.80:8080`) para que otras VMs puedan leer secretos.
 
 ### Despliegue / actualización verificada
 
