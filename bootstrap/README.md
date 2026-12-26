@@ -116,3 +116,48 @@ pveum user token add tofu@pve day0 --privsep 0
    ```
 
 > **Ciclo de vida de `day0`:** los tokens `tofu@pve!day0` y el archivo local `day0.tfvars` son desechables. Apenas `infisical` esté arriba (Fase 1), se reemplazan por un token dedicado guardado en Infisical y se revocan en Proxmox.
+
+---
+
+## 5. Conectar las Seed VMs a Tailscale y habilitar `docker` sin `sudo`
+
+**Qué hace:** agrega el usuario `ops` al grupo `docker`, instala Tailscale y une cada VM a tu tailnet sin activar Tailscale SSH (`--ssh=false`, manteniendo solo tu `sshd` endurecido con llave `ed25519`).
+
+**Para qué sirve:** administrar toda la infraestructura únicamente por tu red privada cifrada Tailscale (sin confiar en la LAN local).
+
+### Comandos verificados (desde PowerShell en tu PC)
+
+```powershell
+# En infisical (10.11.11.80)
+ssh -t ops@10.11.11.80 "sudo usermod -aG docker ops && curl -fsSL https://tailscale.com/install.sh | sudo sh && sudo tailscale up --ssh=false"
+
+# En devops-core (10.11.11.81)
+ssh -t ops@10.11.11.81 "sudo usermod -aG docker ops && curl -fsSL https://tailscale.com/install.sh | sudo sh && sudo tailscale up --ssh=false"
+```
+
+Luego en el panel de Tailscale, deshabilitar **Key expiry** en los 4 servidores (`prodsys`, `gamesys`, `infisical`, `devops-core`) para que no pierdan sesión a los 180 días:
+
+| Máquina | IP LAN | IP Tailscale | Key expiry |
+| --- | --- | --- | --- |
+| `prodsys` | `10.11.11.19` | `100.70.23.90` | Deshabilitado |
+| `gamesys` | `10.11.11.3` | `100.122.195.13` | Deshabilitado |
+| `infisical` | `10.11.11.80` | `100.108.131.71` | Deshabilitado |
+| `devops-core` | `10.11.11.81` | `100.83.196.69` | Deshabilitado |
+
+---
+
+## 6. Desplegar Infisical (Vault de secretos) en `100.108.131.71`
+
+**Qué hace:** copia `compose/infisical/` a `/opt/infisical` en la VM `infisical`, genera las llaves criptográficas (`.env`, `chmod 600`) directamente dentro de la VM sin pasar por Git, y levanta 3 contenedores: `infisical-backend` (`:8080`), `postgres:16-alpine` y `redis:7-alpine`.
+
+**Para qué sirve:** tener tu bóveda centralizada de secretos corriendo en `Prodsys` (aislada de `Gamesys`), accesible por Tailscale en `http://100.108.131.71:8080`.
+
+### Comandos verificados (desde la raíz `E:\homelab\homelab-infra`)
+
+```powershell
+ssh ops@100.108.131.71 "sudo mkdir -p /opt/infisical && sudo chown ops:ops /opt/infisical"
+scp compose\infisical\compose.yaml compose\infisical\init-and-up.sh ops@100.108.131.71:/opt/infisical/
+ssh ops@100.108.131.71 "chmod +x /opt/infisical/init-and-up.sh && /opt/infisical/init-and-up.sh"
+```
+
+Verificación: los 3 contenedores muestran estado `Up` / `healthy` y `http://100.108.131.71:8080` carga la UI de Infisical.

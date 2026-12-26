@@ -1,4 +1,4 @@
-﻿# Secretos y estados locales (nunca subir a Git)
+# Secretos y estados locales (nunca subir a Git)
 *.tfstate
 *.tfstate.*
 *.tfvars
@@ -8,3 +8,6 @@
 *.env
 *.key
 *.pem
+
+# Local env secrets
+!.env.example
