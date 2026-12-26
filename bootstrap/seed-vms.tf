@@ -22,7 +22,7 @@ terraform {
 
 variable "prodsys_endpoint" {
   type    = string
-  default = "https://10.11.11.19:8006/"
+  default = "https://100.70.23.90:8006/"
 }
 
 variable "prodsys_node" {
@@ -33,12 +33,12 @@ variable "prodsys_node" {
 variable "prodsys_token" {
   type        = string
   sensitive   = true
-  description = "API token en formato tofu@pve!day0=<UUID> creado en Prodsys"
+  description = "API token en formato tofu@pve!jenkins=<UUID> creado en Prodsys"
 }
 
 variable "gamesys_endpoint" {
   type    = string
-  default = "https://10.11.11.3:8006/"
+  default = "https://100.122.195.13:8006/"
 }
 
 variable "gamesys_node" {
@@ -49,7 +49,7 @@ variable "gamesys_node" {
 variable "gamesys_token" {
   type        = string
   sensitive   = true
-  description = "API token en formato tofu@pve!day0=<UUID> creado en Gamesys"
+  description = "API token en formato tofu@pve!jenkins=<UUID> creado en Gamesys"
 }
 
 variable "ssh_public_key_path" {
@@ -128,8 +128,9 @@ resource "proxmox_virtual_environment_vm" "infisical" {
   }
 
   network_device {
-    bridge = "vmbr0"
-    model  = "virtio"
+    bridge   = "vmbr0"
+    model    = "virtio"
+    firewall = true
   }
 
   serial_device {}
@@ -199,8 +200,9 @@ resource "proxmox_virtual_environment_vm" "devops_core" {
   }
 
   network_device {
-    bridge = "vmbr0"
-    model  = "virtio"
+    bridge   = "vmbr0"
+    model    = "virtio"
+    firewall = true
   }
 
   serial_device {}
@@ -234,7 +236,7 @@ resource "proxmox_virtual_environment_vm" "devops_core" {
 
 output "seed_vms" {
   value = {
-    infisical   = { node = var.prodsys_node, vm_id = proxmox_virtual_environment_vm.infisical.vm_id, ip = "10.11.11.80", ssh = "ssh ops@10.11.11.80" }
-    devops_core = { node = var.gamesys_node, vm_id = proxmox_virtual_environment_vm.devops_core.vm_id, ip = "10.11.11.81", ssh = "ssh ops@10.11.11.81" }
+    infisical   = { node = var.prodsys_node, vm_id = proxmox_virtual_environment_vm.infisical.vm_id, ip = "10.11.11.80", ssh = "ssh ops@100.108.131.71" }
+    devops_core = { node = var.gamesys_node, vm_id = proxmox_virtual_environment_vm.devops_core.vm_id, ip = "10.11.11.81", ssh = "ssh ops@100.83.196.69" }
   }
 }

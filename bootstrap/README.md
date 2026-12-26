@@ -267,3 +267,28 @@ Verificación: `Successfully configured the backend "http"!` y el estado **`boot
    ```powershell
    Remove-Item E:\homelab\homelab-infra\bootstrap\day0.tfvars, E:\homelab\homelab-infra\bootstrap\terraform.tfstate, E:\homelab\homelab-infra\bootstrap\terraform.tfstate.backup -ErrorAction SilentlyContinue
    ```
+
+---
+
+## 11. Proxmox Firewall — Acceso administrativo solo por Tailscale
+
+**Qué hace:** cambia los endpoints de Proxmox en `bootstrap/seed-vms.tf` a sus IPs Tailscale (`100.70.23.90` y `100.122.195.13`), activa `firewall = true` en la NIC de `infisical` y `devops-core`, y aplica `bootstrap/firewall.tf` vía OpenTofu.
+
+**Para qué sirve:** impedir cualquier acceso desde la LAN local (`10.11.11.0/24`) hacia `infisical` y `devops-core` a nivel de hipervisor (antes de que los paquetes toquen Docker), manteniendo acceso admin exclusivo por Tailscale y dejando abiertas únicamente las rutas puntuales desde Prod DMZ (`VLAN 50`, `10.50.0.0/24`):
+- **`infisical` (`180`)**: UDP `41641` (Tailscale WireGuard) + TCP `8080` solo desde `10.50.0.0/24` (Infisical Agent).
+- **`devops-core` (`181`)**: UDP `41641` (Tailscale WireGuard) + TCP `3100` (Loki) y TCP `5050` (GitLab Registry) solo desde `10.50.0.0/24`.
+- **Proxmox hosts (`Prodsys` y `Gamesys`)**: reglas de cluster permitiendo `tailscale0` y UDP `41641`. Otras VMs sin `firewall = true` en su NIC no se ven afectadas.
+
+### Comandos verificados
+
+```powershell
+cd E:\homelab\homelab-infra\bootstrap
+tofu plan
+tofu apply   # 8 added, 2 changed, 0 destroyed
+```
+
+### Verificación en vivo
+
+- **Tailscale SSH**: `ssh ops@100.108.131.71 hostname` (`infisical`) y `ssh ops@100.83.196.69 hostname` (`devops-core`) → OK.
+- **Tailscale HTTPS**: `infisical.kosmosys.work` (`200`), `gitlab.kosmosys.work` (`302`), `plane.kosmosys.work` (`200`) → OK.
+- **LAN SSH**: `ssh ops@10.11.11.80` y `ssh ops@10.11.11.81` → `Connection timed out` (bloqueado).
