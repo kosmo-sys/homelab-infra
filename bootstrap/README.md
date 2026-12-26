@@ -161,3 +161,39 @@ ssh ops@100.108.131.71 "chmod +x /opt/infisical/init-and-up.sh && /opt/infisical
 ```
 
 Verificación: los 3 contenedores muestran estado `Up` / `healthy` y `http://100.108.131.71:8080` carga la UI de Infisical.
+
+---
+
+## 7. Desplegar el Control Plane en `devops-core` (`100.83.196.69`)
+
+**Qué hace:** levanta en `/opt/devops-core` los cuatro servicios base del Control Plane mediante Docker Compose:
+
+| Servicio | Puerto Tailscale | Rol |
+| --- | --- | --- |
+| **GitLab CE** | `:80` (Web) · `:2222` (Git SSH) · `:5050` (Container Registry) | Repositorios GitOps, imágenes Docker, paquetes y estado de OpenTofu |
+| **Jenkins** | `:8080` (Web) · `:50000` (Agentes) | Pipelines de CI/CD y aprobaciones manuales a Prod |
+| **Grafana** | `:3000` (Web) | Dashboards de logs y alertas (Loki ya pre-conectado) |
+| **Loki** | `:3100` (API) | Almacenamiento de logs con retención automática de 14 días (`336h`) |
+
+**Para qué sirve:** tener tu plataforma completa de Git, CI/CD y observabilidad corriendo 100% auto-alojada en `Gamesys` y accesible por Tailscale.
+
+### Comandos verificados (desde la raíz `E:\homelab\homelab-infra`)
+
+```powershell
+ssh ops@100.83.196.69 "sudo mkdir -p /opt/devops-core && sudo chown ops:ops /opt/devops-core"
+scp compose\devops-core\compose.yaml compose\devops-core\loki-config.yml compose\devops-core\grafana-datasources.yml compose\devops-core\init-and-up.sh ops@100.83.196.69:/opt/devops-core/
+ssh ops@100.83.196.69 "chmod +x /opt/devops-core/init-and-up.sh && /opt/devops-core/init-and-up.sh"
+```
+
+### Cómo obtener las contraseñas iniciales (sin guardarlas en Git)
+
+```powershell
+# Grafana (usuario: admin)
+ssh ops@100.83.196.69 "grep GF_SECURITY_ADMIN_PASSWORD /opt/devops-core/.env"
+
+# Jenkins (asistente inicial)
+ssh ops@100.83.196.69 "docker exec jenkins cat /var/jenkins_home/secrets/initialAdminPassword"
+
+# GitLab CE (usuario: root)
+ssh ops@100.83.196.69 "docker exec gitlab grep 'Password:' /etc/gitlab/initial_root_password"
+```

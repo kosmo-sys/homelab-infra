@@ -16,7 +16,8 @@ Todo lo ejecutado y comprobado en vivo se documenta en **[`bootstrap/README.md`]
 | 4. Seed VMs `infisical` (`10.11.11.80`) y `devops-core` (`10.11.11.81`) con OpenTofu | Listo | [`bootstrap/seed-vms.tf`](./bootstrap/seed-vms.tf) |
 | 5. Tailscale con *Key expiry* deshabilitado en los 4 servidores | Listo | [`bootstrap/README.md`](./bootstrap/README.md) |
 | 6. Vault **Infisical** corriendo en `http://100.108.131.71:8080` | Listo | [`compose/infisical/`](./compose/infisical/) |
-| 7. Control Plane **`devops-core`** (GitLab CE, Jenkins, Plane CE, Grafana, Loki, `notify-router`) | Siguiente | `compose/devops-core/` |
+| 7. Control Plane **`devops-core`** (GitLab CE, Jenkins, Grafana, Loki) en `100.83.196.69` | Listo | [`compose/devops-core/`](./compose/devops-core/) |
+| 8. Cloudflare Zero Trust (`F0-05`: API Token + política `Allow Humano` + 0 puertos abiertos) | Siguiente | Fase 0 cierre |
 
 ## Regla de secretos
 

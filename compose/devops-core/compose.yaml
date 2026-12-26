@@ -1,0 +1,82 @@
+services:
+  gitlab:
+    image: gitlab/gitlab-ce:latest
+    container_name: gitlab
+    hostname: devops-core
+    restart: unless-stopped
+    shm_size: "256m"
+    ports:
+      - "80:80"
+      - "2222:22"
+      - "5050:5050"
+    environment:
+      GITLAB_OMNIBUS_CONFIG: |
+        external_url 'http://100.83.196.69'
+        gitlab_rails['gitlab_shell_ssh_port'] = 2222
+        registry_external_url 'http://10.11.11.81:5050'
+        gitlab_rails['registry_enabled'] = true
+        gitlab_rails['packages_enabled'] = true
+        # Optimizado para homelab (ahorra ~1.5 GB RAM)
+        puma['worker_processes'] = 2
+        sidekiq['concurrency'] = 10
+        prometheus_monitoring['enable'] = false
+        gitlab_rails['usage_ping_enabled'] = false
+    volumes:
+      - gitlab_config:/etc/gitlab
+      - gitlab_logs:/var/log/gitlab
+      - gitlab_data:/var/opt/gitlab
+    networks:
+      - devops
+
+  jenkins:
+    image: jenkins/jenkins:lts-jdk21
+    container_name: jenkins
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+      - "50000:50000"
+    environment:
+      - JAVA_OPTS=-Xmx1536m -Djenkins.install.runSetupWizard=true
+    volumes:
+      - jenkins_home:/var/jenkins_home
+    networks:
+      - devops
+
+  loki:
+    image: grafana/loki:3.3.2
+    container_name: loki
+    restart: unless-stopped
+    command: -config.file=/etc/loki/loki-config.yml
+    ports:
+      - "3100:3100"
+    volumes:
+      - ./loki-config.yml:/etc/loki/loki-config.yml:ro
+      - loki_data:/loki
+    networks:
+      - devops
+
+  grafana:
+    image: grafana/grafana:latest
+    container_name: grafana
+    restart: unless-stopped
+    depends_on:
+      - loki
+    ports:
+      - "3000:3000"
+    env_file: .env
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./grafana-datasources.yml:/etc/grafana/provisioning/datasources/loki.yml:ro
+    networks:
+      - devops
+
+volumes:
+  gitlab_config:
+  gitlab_logs:
+  gitlab_data:
+  jenkins_home:
+  loki_data:
+  grafana_data:
+
+networks:
+  devops:
