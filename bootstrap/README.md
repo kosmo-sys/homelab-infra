@@ -80,3 +80,39 @@ pveum user token add tofu@pve day0 --privsep 0
 ```
 
 > **Seguridad:** el `value` se muestra una sola vez. Guárdalo únicamente en `bootstrap/day0.tfvars` (ignorado por `.gitignore`); nunca se sube a Git.
+
+---
+
+## 4. Provisionar las 2 Seed VMs con OpenTofu (`seed-vms.tf`)
+
+**Qué hace:** clona la Plantilla `9000` en ambos nodos para crear las dos máquinas base del homelab con IP fija, llave SSH (`ops`) y `qemu-guest-agent` activos:
+
+| VM | Nodo | VMID | IP fija | Recursos | Rol |
+| --- | --- | --- | --- | --- | --- |
+| `infisical` | `Prodsys` | `180` | `10.11.11.80` | 2 vCPU · 2 GB RAM · 20 GB (`lvmthin`) | Vault centralizado de secretos |
+| `devops-core` | `Gamesys` | `181` | `10.11.11.81` | 6 vCPU · 12 GB RAM · 140 GB (`lvmthin`) | GitLab CE, Jenkins, Plane CE, Grafana, Loki, `notify-router` |
+
+**Para qué sirve:** dejar la infraestructura base 100% reproducible desde Git en ~1–2 minutos, usando IPs fuera del pool DHCP de pfSense (que parte en `.100`). Gracias a `lvmthin`, los discos ocupan solo ~`2.4 GB` reales al nacer.
+
+### Comandos verificados (desde PowerShell en tu PC)
+
+1. Instalar OpenTofu (si no está instalado) y abrir una terminal nueva:
+   ```powershell
+   winget install --id OpenTofu.Tofu -e
+   ```
+2. Copiar `bootstrap\day0.tfvars.example` a `bootstrap\day0.tfvars` (ignorado por Git) y pegar los dos tokens en formato `tofu@pve!day0=<UUID>`.
+3. Inicializar, revisar el simulacro (`plan`) y aplicar (`apply`):
+   ```powershell
+   cd E:\homelab\homelab-infra\bootstrap
+   tofu init
+   tofu plan "-var-file=day0.tfvars"
+   tofu apply "-var-file=day0.tfvars"
+   ```
+   > **Nota de PowerShell:** las comillas en `"-var-file=day0.tfvars"` son obligatorias porque si no PowerShell parte el argumento en el `=`.
+4. Verificar acceso SSH sin contraseña y Docker listo en ambas VMs:
+   ```powershell
+   ssh ops@10.11.11.80 "hostname && docker --version && df -h /"
+   ssh ops@10.11.11.81 "hostname && docker --version && df -h /"
+   ```
+
+> **Ciclo de vida de `day0`:** los tokens `tofu@pve!day0` y el archivo local `day0.tfvars` son desechables. Apenas `infisical` esté arriba (Fase 1), se reemplazan por un token dedicado guardado en Infisical y se revocan en Proxmox.

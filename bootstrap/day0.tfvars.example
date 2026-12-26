@@ -1,0 +1,5 @@
+# Copia este archivo a day0.tfvars (ignorado por Git) y reemplaza los UUIDs.
+# Formato exacto: tofu@pve!day0=<UUID>
+
+prodsys_token = "tofu@pve!day0=REEMPLAZA_CON_UUID_DE_PRODSYS"
+gamesys_token = "tofu@pve!day0=REEMPLAZA_CON_UUID_DE_GAMESYS"
