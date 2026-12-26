@@ -222,3 +222,17 @@ tofu init -migrate-state
 ```
 
 Verificación: `Successfully configured the backend "http"!` y el estado **`bootstrap-seed-vms`** aparece en GitLab bajo **Operate → Terraform states**.
+
+---
+
+## 9. Backup automático GitLab → GitHub (Push Mirror)
+
+**Qué hace:** configura el repositorio `homelab/homelab-infra` en GitLab para que cada `git push` a GitLab se replique automáticamente a `https://github.com/kosmo-sys/homelab-infra.git`.
+
+**Para qué sirve:** tener un respaldo externo automático de toda tu infraestructura como código en GitHub privado sin hacer doble `git push` manual.
+
+### Configuración verificada
+
+1. **GitHub** (**Settings → Developer settings → Personal access tokens → Fine-grained tokens**): token `gitlab-mirror-all` en `kosmo-sys`, **All repositories**, permiso **Contents: Read and write** (reutilizable para todos los proyectos futuros).
+2. **Infisical** (`platform-infra` → `Production`): guardado como **`GITHUB_MIRROR_TOKEN`**.
+3. **GitLab** (`homelab/homelab-infra` → **Settings → Repository → Mirroring repositories**): Push mirror a `https://github.com/kosmo-sys/homelab-infra.git` con usuario `kosmo-sys` y `GITHUB_MIRROR_TOKEN`.
