@@ -236,3 +236,34 @@ Verificación: `Successfully configured the backend "http"!` y el estado **`boot
 1. **GitHub** (**Settings → Developer settings → Personal access tokens → Fine-grained tokens**): token `gitlab-mirror-all` en `kosmo-sys`, **All repositories**, permiso **Contents: Read and write** (reutilizable para todos los proyectos futuros).
 2. **Infisical** (`platform-infra` → `Production`): guardado como **`GITHUB_MIRROR_TOKEN`**.
 3. **GitLab** (`homelab/homelab-infra` → **Settings → Repository → Mirroring repositories**): Push mirror a `https://github.com/kosmo-sys/homelab-infra.git` con usuario `kosmo-sys` y `GITHUB_MIRROR_TOKEN`.
+
+---
+
+## 10. Tokens definitivos de Proxmox en Infisical y limpieza de Día 0
+
+**Qué hace:** reemplaza los tokens temporales `tofu@pve!day0` (que estaban en el archivo local `day0.tfvars`) por tokens definitivos `tofu@pve!jenkins` guardados exclusivamente en Infisical, y elimina `day0.tfvars` y los restos locales de `terraform.tfstate`.
+
+**Para qué sirve:** no dejar credenciales de Proxmox ni archivos de estado en tu PC; toda ejecución futura de OpenTofu lee los tokens desde Infisical en memoria y el estado desde GitLab.
+
+### Comandos verificados
+
+1. En la Shell de **Prodsys** y en la Shell de **Gamesys**:
+   ```bash
+   pveum user token add tofu@pve jenkins --privsep=0
+   ```
+2. En Infisical (`platform-infra` → `Production`): guardar **`PROXMOX_PRODSYS_TOKEN`** y **`PROXMOX_GAMESYS_TOKEN`** con formato `tofu@pve!jenkins=<value>`.
+3. Verificar con OpenTofu en memoria (sin archivo `.tfvars`):
+   ```powershell
+   cd E:\homelab\homelab-infra\bootstrap
+   $env:TF_HTTP_PASSWORD     = "<GITLAB_TF_STATE_TOKEN>"
+   $env:TF_VAR_prodsys_token = "<PROXMOX_PRODSYS_TOKEN>"
+   $env:TF_VAR_gamesys_token = "<PROXMOX_GAMESYS_TOKEN>"
+   tofu plan   # Resultado: No changes. Your infrastructure matches the configuration.
+   ```
+4. Revocar `day0` en **Prodsys** y **Gamesys** y borrar los archivos locales de Día 0:
+   ```bash
+   pveum user token remove tofu@pve day0
+   ```
+   ```powershell
+   Remove-Item E:\homelab\homelab-infra\bootstrap\day0.tfvars, E:\homelab\homelab-infra\bootstrap\terraform.tfstate, E:\homelab\homelab-infra\bootstrap\terraform.tfstate.backup -ErrorAction SilentlyContinue
+   ```
