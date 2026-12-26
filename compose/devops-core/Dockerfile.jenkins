@@ -1,0 +1,43 @@
+# Jenkins LTS (JDK 21) + OpenTofu, Infisical CLI y jq para los pipelines de infraestructura.
+# Base: la misma imagen que usa compose.yaml (jenkins/jenkins:lts-jdk21).
+FROM jenkins/jenkins:lts-jdk21
+
+USER root
+
+# Herramientas base (git, curl y unzip ya vienen en la imagen; apt solo agrega las que falten)
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      jq curl ca-certificates gnupg unzip git apt-transport-https \
+ && rm -rf /var/lib/apt/lists/*
+
+# OpenTofu desde el repositorio oficial .deb (https://opentofu.org/docs/intro/install/deb/)
+RUN install -m 0755 -d /etc/apt/keyrings \
+ && curl -fsSL https://get.opentofu.org/opentofu.gpg -o /etc/apt/keyrings/opentofu.gpg \
+ && curl -fsSL https://packages.opentofu.org/opentofu/tofu/gpgkey \
+      | gpg --no-tty --batch --dearmor -o /etc/apt/keyrings/opentofu-repo.gpg \
+ && chmod a+r /etc/apt/keyrings/opentofu.gpg /etc/apt/keyrings/opentofu-repo.gpg \
+ && echo "deb [signed-by=/etc/apt/keyrings/opentofu.gpg,/etc/apt/keyrings/opentofu-repo.gpg] https://packages.opentofu.org/opentofu/tofu/any/ any main" \
+      > /etc/apt/sources.list.d/opentofu.list \
+ && chmod a+r /etc/apt/sources.list.d/opentofu.list \
+ && apt-get update \
+ && apt-get install -y --no-install-recommends tofu \
+ && rm -rf /var/lib/apt/lists/*
+
+# Infisical CLI: paquete .deb oficial del ultimo release en GitHub (linux/amd64), verificado con checksums.txt.
+# (El repo apt artifacts-cli.infisical.com devolvia 403 en dists/stable/InRelease el 2026-12-26.)
+RUN set -eux; \
+    test "$(dpkg --print-architecture)" = "amd64"; \
+    ver="$(curl -fsSL https://api.github.com/repos/Infisical/cli/releases/latest | jq -r .tag_name)"; \
+    ver="${ver#v}"; \
+    cd /tmp; \
+    curl -fsSL -o infisical.deb "https://github.com/Infisical/cli/releases/download/v${ver}/infisical_${ver}_linux_amd64.deb"; \
+    curl -fsSL -o infisical-checksums.txt "https://github.com/Infisical/cli/releases/download/v${ver}/checksums.txt"; \
+    expected="$(awk -v f="infisical_${ver}_linux_amd64.deb" '$2 == f { print $1 }' infisical-checksums.txt)"; \
+    echo "${expected}  infisical.deb" | sha256sum -c -; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends /tmp/infisical.deb; \
+    rm -f /tmp/infisical.deb /tmp/infisical-checksums.txt; \
+    rm -rf /var/lib/apt/lists/*; \
+    tofu --version; infisical --version; jq --version
+
+USER jenkins
