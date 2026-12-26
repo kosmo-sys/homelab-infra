@@ -74,3 +74,41 @@ ssh ops@100.83.196.69 "grep -v '^CLOUDFLARE_API_TOKEN=' /opt/devops-core/.env > 
 ```
 
 > **Nota de mínimo privilegio:** el token usado por Caddy solo necesita `DNS: Edit` + `Zone: Read` en `kosmosys.work`. En Fase 1 se puede separar de `homelab-opentofu` si se desea aislar aún más los permisos.
+
+---
+
+## 3. Stack `compose/plane/` — Plane CE (`https://plane.kosmosys.work`)
+
+**Qué corre:** Plane Community Edition `v1.5.3` en `devops-core` (`/opt/plane`): `web`, `space`, `admin`, `live`, `api`, `worker`, `beat-worker`, `migrator` (termina con código 0 al acabar las migraciones), `plane-db` (PostgreSQL), `plane-redis` (Valkey), `plane-mq` (RabbitMQ), `plane-minio` (archivos) y `plane-proxy` (proxy interno de Plane).
+
+**Para qué sirve:** es el tablero central de tickets donde se coordinan tareas, proyectos y comentarios antes de cada release.
+
+**Cómo llega el tráfico:** `devops-caddy` no usa red host; está en la red Docker `devops-core_devops`. Por eso `plane-proxy` se une a esa red y Caddy le habla por nombre (`plane-proxy:80`). El proxy de Plane solo publica `127.0.0.1:8088` (pruebas locales en la VM), nunca `80`/`443`, que ya usa Caddy.
+
+**DNS (ya creado en Cloudflare):** registro `A` `plane` → `100.83.196.69`, **DNS only** (nube gris).
+
+**Secretos:** `init-and-up.sh` genera `/opt/plane/.env` (`chmod 600`) con claves aleatorias (base de datos, RabbitMQ, MinIO, `SECRET_KEY`, `LIVE_SERVER_SECRET_KEY`) solo si no existe. Si ya existe, lo conserva intacto. Nunca se sube a Git; `.env.example` solo tiene nombres y marcadores.
+
+### Despliegue verificado
+
+```powershell
+cd E:\homelab\homelab-infra
+ssh ops@100.83.196.69 "sudo mkdir -p /opt/plane && sudo chown ops:ops /opt/plane"
+scp compose\plane\compose.yaml compose\plane\.env.example compose\plane\init-and-up.sh ops@100.83.196.69:/opt/plane/
+ssh ops@100.83.196.69 "chmod +x /opt/plane/init-and-up.sh && /opt/plane/init-and-up.sh"
+scp compose\devops-core\Caddyfile ops@100.83.196.69:/opt/devops-core/Caddyfile
+ssh ops@100.83.196.69 "docker exec devops-caddy caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile"
+```
+
+### Comprobaciones verificadas
+
+```powershell
+ssh ops@100.83.196.69 "cd /opt/plane && docker compose ps -a"
+curl.exe -sI https://plane.kosmosys.work
+```
+
+- Todos los servicios de Plane `Up` (`web`, `space` y `admin` además `healthy`); `migrator` `Exited (0)`.
+- `https://plane.kosmosys.work` responde **HTTP 200** con certificado **Let's Encrypt** para `plane.kosmosys.work`; `http://` redirige a `https://` (308).
+- `/api/instances/`, `/god-mode/` y `/spaces/` responden 200.
+
+**Primer uso:** abre `https://plane.kosmosys.work/god-mode/` para crear el administrador de la instancia y luego `https://plane.kosmosys.work` para crear tu cuenta y tu primer workspace.
