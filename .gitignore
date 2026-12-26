@@ -1,0 +1,10 @@
+﻿# Secretos y estados locales (nunca subir a Git)
+*.tfstate
+*.tfstate.*
+*.tfvars
+!*.tfvars.example
+.terraform/
+.env
+*.env
+*.key
+*.pem
