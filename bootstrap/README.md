@@ -197,3 +197,28 @@ ssh ops@100.83.196.69 "docker exec jenkins cat /var/jenkins_home/secrets/initial
 # GitLab CE (usuario: root)
 ssh ops@100.83.196.69 "docker exec gitlab grep 'Password:' /etc/gitlab/initial_root_password"
 ```
+
+---
+
+## 8. Migrar el estado de OpenTofu a GitLab (HTTP State Backend)
+
+**Qué hace:** mueve el archivo de estado de OpenTofu (`terraform.tfstate`, donde OpenTofu anota qué VMs ya creó y sus IDs en Proxmox) desde el disco local de tu PC hacia el backend HTTP integrado de tu GitLab (`homelab/homelab-infra`, Project ID `1`, estado `bootstrap-seed-vms`), configurado en `bootstrap/backend.tf`.
+
+**Para qué sirve:** que cualquier corrida futura de OpenTofu (desde tu PC o desde Jenkins) lea el mismo estado actualizado, con **cifrado en reposo**, **historial de versiones** y **bloqueo automático (lock)** para evitar que dos ejecuciones paralelas corrompan el estado. Infisical guarda las llaves (como el token de acceso), mientras que GitLab guarda el código y el estado vivo de OpenTofu.
+
+### Requisitos previos (ejecutados en GitLab e Infisical)
+
+1. Subir el repo local a GitLab (`ssh://git@gitlab/homelab/homelab-infra.git`, puerto `2222` en `~/.ssh/config`).
+2. En GitLab (`homelab/homelab-infra` → **Settings → Access tokens**), crear el token de proyecto `opentofu-state` con rol **Maintainer** y scope **`api`**.
+3. Guardar ese token en Infisical (**`platform-infra`** → **`Production`**) como **`GITLAB_TF_STATE_TOKEN`**.
+
+### Comandos verificados
+
+```powershell
+cd E:\homelab\homelab-infra\bootstrap
+$env:TF_HTTP_PASSWORD = "<valor de GITLAB_TF_STATE_TOKEN en Infisical>"
+tofu init -migrate-state
+# Responder "yes" cuando pregunte si copiar el estado local al nuevo backend
+```
+
+Verificación: `Successfully configured the backend "http"!` y el estado **`bootstrap-seed-vms`** aparece en GitLab bajo **Operate → Terraform states**.
