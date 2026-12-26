@@ -54,7 +54,7 @@ variable "gamesys_token" {
 
 variable "ssh_public_key_path" {
   type        = string
-  default     = "~/.ssh/id_ed25519.pub"
+  default     = "./ops_id_ed25519.pub"
   description = "Llave pública SSH que Cloud-Init inyectará al usuario ops"
 }
 

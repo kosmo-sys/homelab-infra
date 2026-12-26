@@ -55,6 +55,9 @@ services:
       dockerfile: Dockerfile.jenkins
     container_name: jenkins
     restart: unless-stopped
+    # gitlab.kosmosys.work es el hostname del contenedor gitlab (solo HTTP :80); HTTPS lo termina Caddy en el host.
+    extra_hosts:
+      - "gitlab.kosmosys.work:100.83.196.69"
     ports:
       - "8080:8080"
       - "50000:50000"

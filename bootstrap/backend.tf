@@ -1,4 +1,4 @@
-﻿# ==============================================================================
+# ==============================================================================
 # OpenTofu HTTP State Backend — GitLab CE (homelab/homelab-infra, Project ID 1)
 # La contraseña (GITLAB_TF_STATE_TOKEN de Infisical) nunca se escribe aquí:
 # se pasa en memoria con la variable de entorno TF_HTTP_PASSWORD.
