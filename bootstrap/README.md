@@ -466,3 +466,59 @@ Already up to date: 0.1.7 (sha256: e0552b7b636cb67195c179a63a8df2b02c759f694a46e
 ### Verificacion en vivo (2026-12-27)
 - Jenkins `homelab-infra-deploy` Build #29 (`homelab-infra` `62d4e43`): `Plan: 2 to add, 0 to change, 0 to destroy.`, aprobado por el operador en la puerta de aprobacion, `Apply complete! Resources: 2 added, 0 changed, 0 destroyed.`
 - Los valores aparecen como `(sensitive value)` en el log; ningun secreto se imprimio.
+
+## 16. Paso obligatorio al recrear `dev-agents`: llave SSH del coding bot (`grok-bot-devops-cloud-box`)
+
+**Qué hace:** autoriza en `dev-agents` la llave pública SSH de `devops-cloud-box` (el computador desde el que trabaja el coding bot), con el comentario `grok-bot-devops-cloud-box` para identificarla, y la deja versionada en [`bootstrap/bot_devops_id_ed25519.pub`](./bot_devops_id_ed25519.pub):
+
+```text
+ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIA7KN1c0v30stauR6t31AgDi4GMNPELAk76ZusqPoHDL grok-bot-devops-cloud-box
+```
+
+Huella: `256 SHA256:Q6uAt3pEpuhtyHAWbMo6tpkIRjoTarTtKkeQALI6gMU grok-bot-devops-cloud-box (ED25519)`.
+
+**Por qué es obligatorio:** el SSH del bot tiene 2 capas. La capa 1 (Cloudflare Access) la pasa el Service Token `dev-agents-coding-bot`; la capa 2 (`sshd`, solo llave pública) exige que esta llave esté en `/home/ops/.ssh/authorized_keys`. `cloud-init` solo instala `bootstrap/ops_id_ed25519.pub` (`unk@notesys-w`), así que al recrear la VM la llave del bot se pierde y hay que volver a agregarla.
+
+**Por qué no está en OpenTofu:** `bootstrap/dev-agents.tf` declara `keys = [local.ssh_public_key]` dentro de `initialization` y **no** tiene `lifecycle { ignore_changes = [initialization] }`. Agregar ahí `trimspace(file("${path.module}/bot_devops_id_ed25519.pub"))` generaría un diff sobre la VM `dev-agents` existente. Por eso la llave se versiona como archivo y se autoriza como paso manual documentado. Si en el futuro se agrega `ignore_changes` sobre `initialization`, se puede incorporar a `keys` para que las recreaciones la instalen solas.
+
+**Si se recrea la VM `dev-agents` (VMID `182`), este paso debe repetirse**, junto con el de la sección 14.
+
+### Pasos (verificados en vivo)
+
+1. **Agregar la llave versionada a `authorized_keys`** (idempotente: si la llave ya está, no la duplica). Entrar a la VM desde una sesión que ya tenga acceso (`ssh dev-agents` desde Windows) y ejecutar ahí:
+
+   ```bash
+   KEY='ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIA7KN1c0v30stauR6t31AgDi4GMNPELAk76ZusqPoHDL grok-bot-devops-cloud-box'
+   grep -qF AAAAC3NzaC1lZDI1NTE5AAAAIA7KN1c0v30stauR6t31AgDi4GMNPELAk76ZusqPoHDL /home/ops/.ssh/authorized_keys || echo "$KEY" >> /home/ops/.ssh/authorized_keys
+   chmod 600 /home/ops/.ssh/authorized_keys
+   cat /home/ops/.ssh/authorized_keys
+   ```
+
+2. **Probar el login completo del bot** desde `devops-cloud-box`, sin OTP y sin Tailscale, usando `CF_ACCESS_CLIENT_ID` y `CF_ACCESS_CLIENT_SECRET` del almacén local del bot (nunca imprimirlos):
+
+   ```bash
+   ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15 \
+     -o ProxyCommand="/home/box/.local/bin/cloudflared access ssh --hostname %h --service-token-id $CF_ACCESS_CLIENT_ID --service-token-secret $CF_ACCESS_CLIENT_SECRET" \
+     ops@ssh-dev.kosmosys.work "hostname && id && devtools -v"
+   ```
+
+### Verificación en vivo (2026-12-27)
+
+- `/home/ops/.ssh/authorized_keys` en `dev-agents` (`ops:ops`, `600`; directorio `/home/ops/.ssh` `ops:ops`, `700`):
+
+  ```text
+  256 SHA256:PTceGTLUlDw8Ko9sDY/FFXh3W+Bca6RWwBAHrflwk7E unk@notesys-w (ED25519)
+  256 SHA256:Q6uAt3pEpuhtyHAWbMo6tpkIRjoTarTtKkeQALI6gMU grok-bot-devops-cloud-box (ED25519)
+  ```
+
+  La llave del bot aparece una sola vez.
+- Antes de autorizar la llave, la capa 1 ya pasaba con el Service Token pero `sshd` respondía `Permission denied (publickey)` (la capa 2 rechazaba al bot).
+- Después de autorizarla, el comando del paso 2 desde `devops-cloud-box` terminó con código `0`:
+
+  ```text
+  dev-agents
+  uid=1000(ops) gid=1000(ops) groups=1000(ops),4(adm),20(dialout),24(cdrom),25(floppy),27(sudo),29(audio),30(dip),44(video),46(plugdev)
+  devtools 0.1.7 (commit: 648b55f, built: 2026-12-27T05:45:21Z, go1.24.13, linux/amd64)
+  ```
+
+- Con esto queda verificado de punta a punta el SSH Zero Trust del coding bot y se cierra la **Fase 2**.
