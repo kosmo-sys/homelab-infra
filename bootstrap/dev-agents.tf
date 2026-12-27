@@ -99,23 +99,6 @@ resource "proxmox_virtual_environment_firewall_rules" "dev_agents" {
     comment = "Allow ping"
   }
 
-  rule {
-    type    = "in"
-    action  = "ACCEPT"
-    proto   = "tcp"
-    dport   = "22"
-    source  = "10.11.11.0/24"
-    comment = "Bootstrap SSH from LAN (se cerrara al activar Cloudflare Tunnel ssh-dev)"
-  }
-
-  rule {
-    type    = "in"
-    action  = "ACCEPT"
-    proto   = "tcp"
-    dport   = "22"
-    source  = "100.64.0.0/10"
-    comment = "SSH via Tailscale"
-  }
 
   # --- Outbound Anti-Cheat Drops ---
   rule {
@@ -154,6 +137,6 @@ output "dev_agents_vm" {
     node  = var.gamesys_node
     vm_id = proxmox_virtual_environment_vm.dev_agents.vm_id
     ip    = "10.11.11.82"
-    ssh   = "ssh ops@10.11.11.82"
+    ssh   = "ssh dev-agents (via ssh-dev.kosmosys.work)"
   }
 }

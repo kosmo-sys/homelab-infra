@@ -41,6 +41,7 @@ Infraestructura como código (OpenTofu, Docker Compose, scripts de bootstrap) de
 | --- | --- | --- |
 | VM `dev-agents` (`Gamesys`, VMID `182`, `10.11.11.82`, 4 vCPU, 8 GB RAM, 80 GB disco, Docker, `cloudflared 2026.12.2`, firewall anti-cheat bloqueando `Prodsys`/`Gamesys`/pfSense/`VLAN 50`) | Listo | [`bootstrap/dev-agents.tf`](./bootstrap/dev-agents.tf) |
 | Cloudflare Zero Trust SSH (`dev-agents` tunnel, CNAME `ssh-dev.kosmosys.work`, Service Token `dev-agents-coding-bot`, política `Allow Dev-Agents Bot`, Access App `SSH dev-agents` con `Allow Humano` + bot) | Listo | [`bootstrap/dev-agents.tf`](./bootstrap/dev-agents.tf) |
+| Endurecimiento SSH 2 capas en `dev-agents` (`sshd` solo en `127.0.0.1:22`, `PermitRootLogin no`, `PasswordAuthentication no`, reglas inbound `:22` eliminadas de Proxmox Firewall, verificado `ssh dev-agents` OK y LAN `:22` bloqueado) | Listo | [`bootstrap/dev-agents.tf`](./bootstrap/dev-agents.tf) |
 ## Regla de secretos
 
 Nunca se suben secretos a este repo (`.gitignore` bloquea `*.tfvars`, `*.tfstate*` y `.env`). Las llaves reales viven en **Infisical** (`https://infisical.kosmosys.work`, proyecto `platform-infra`) o en archivos `.env` locales dentro de cada VM (`chmod 600`).

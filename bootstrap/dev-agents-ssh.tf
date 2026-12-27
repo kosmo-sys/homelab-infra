@@ -17,19 +17,6 @@ variable "cloudflare_zone_id" {
   description = "Cloudflare Zone ID para kosmosys.work (inyectado desde Infisical via TF_VAR_cloudflare_zone_id)"
 }
 
-# Desvincula del estado el túnel anterior borrado manualmente en el panel (soft-deleted en Cloudflare API)
-removed {
-  from = cloudflare_zero_trust_tunnel_cloudflared.dev_agents
-  lifecycle {
-    destroy = false
-  }
-}
-
-removed {
-  from = cloudflare_zero_trust_tunnel_cloudflared_config.dev_agents
-  lifecycle {
-    destroy = false
-  }
 }
 
 resource "cloudflare_zero_trust_tunnel_cloudflared" "dev_agents_tunnel" {
