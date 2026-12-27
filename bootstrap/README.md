@@ -1013,3 +1013,5 @@ ssh ops@100.91.79.110 "sudo install -m 0644 -o root -g root /tmp/alloy-config.al
 ```
 
 **Verificado en vivo:** se guardó la configuración anterior en `/etc/alloy/config.alloy.sample-20261227`. Se levantó un contenedor temporal `dev43-alloy-probe` con `com.docker.compose.project=hl-alloy-probe` y `com.docker.compose.service=probe` que escribió líneas normales y líneas `ERROR`. En Loki apareció la serie `{project="alloy-probe", env="qa", host="qa-staging", service="probe", container="dev43-alloy-probe"}` con las 12 líneas. El contenedor y la imagen temporal `alpine:3` se borraron después.
+
+- **GitLab SSH desde dev-agents (10.11.11.82/32 -> devops-core:2222)**: regla en ootstrap/firewall.tf para que el servicio devtools-git-broker en dev-agents pueda clonar, traer y subir cambios por SSH a GitLab usando la deploy key de cada app (almacenada en Infisical dev-agents-git). Requiere aplicar 	ofu apply en ootstrap/.

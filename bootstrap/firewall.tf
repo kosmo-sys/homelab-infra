@@ -198,6 +198,15 @@ resource "proxmox_virtual_environment_firewall_rules" "devops_core" {
     type    = "in"
     action  = "ACCEPT"
     proto   = "tcp"
+    dport   = "2222"
+    source  = "10.11.11.82/32"
+    comment = "GitLab SSH desde dev-agents (devtools-git-broker)"
+  }
+
+  rule {
+    type    = "in"
+    action  = "ACCEPT"
+    proto   = "tcp"
     dport   = "443"
     source  = "10.11.11.83/32"
     comment = "HTTPS (Caddy: GitLab/Jenkins) desde qa-staging"
