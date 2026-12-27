@@ -721,3 +721,14 @@ curl -sSI https://gitlab.kosmosys.work:5050/v2/ | head -n 1
 
 **No verificado:** la configuración de las VMs en Proxmox (memoria, ballooning, firewall) no se leyó directo porque no hay acceso SSH a los nodos ni token de API fuera de Infisical/Jenkins; se usó como evidencia el último `tofu plan` (Build #36, sin cambios). Los nombres de los secretos dentro de Infisical no se pueden listar sin descifrarlos; solo se revisaron proyectos, entornos e identidades.
 
+
+
+## 23. DNS comodín de las apps QA (`*.qa.kosmosys.work`)
+
+**Qué hace:** [`qa-dns.tf`](./qa-dns.tf) declara en Cloudflare el registro `*.qa.kosmosys.work A 10.11.11.83`, sin proxy (`proxied = false`) y con TTL 300. Cada app desplegada por `deploy-qa` queda en `http://<slug>.qa.kosmosys.work/`, detrás del proxy Caddy de `qa-staging` (contenedor `qa-caddy`, puerto 80), que crea y configura `homelab-pipelines/scripts/remote-deploy.sh` en cada deploy QA. El detalle del proxy está en el README de `homelab-pipelines`.
+
+**Por qué así:** `dev-agents` y `qa-staging` resuelven con DNS públicos (`1.1.1.1`, `9.9.9.9`), y `/etc/hosts` no admite comodines, así que no sirve el mapeo por VM usado para `gitlab.kosmosys.work`. `notesys-w` también termina resolviendo por DNS públicos. Sin proxy de Cloudflare porque `10.11.11.83` es una IP privada de la LAN.
+
+**Firewall:** no cambia. El puerto 80 de `qa-staging` sigue permitido solo desde `dev-agents` (`10.11.11.82`) y Tailscale (`100.64.0.0/10`).
+
+**Verificado en vivo (27-dic-2026, ~13:04 UTC-3), antes del apply:** `caddy-smoke.qa.kosmosys.work` no resolvía en `dev-agents` ni en `notesys-w`. Con una app temporal detrás del proxy, desde `dev-agents` `curl -H "Host: caddy-smoke.qa.kosmosys.work" http://10.11.11.83/` y `curl --resolve caddy-smoke.qa.kosmosys.work:80:10.11.11.83 http://caddy-smoke.qa.kosmosys.work/` devolvieron `200`. Desde `notesys-w` (LAN `10.11.11.101`) el puerto 80 de `qa-staging` no conecta: su IP de LAN no está permitida y `qa-staging` no está en Tailscale. La app temporal y el proxy de prueba se borraron después.
