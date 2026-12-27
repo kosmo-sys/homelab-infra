@@ -356,7 +356,7 @@ tofu apply   # 8 added, 2 changed, 0 destroyed
    ```text
    10.11.11.81 gitlab.kosmosys.work jenkins.kosmosys.work plane.kosmosys.work
    ```
-   Ojo: `cloud-init` (`manage_etc_hosts: True`) reescribe `/etc/hosts` al reiniciar. Para que persista, conviene usar pfSense DNS Resolver (Host Overrides) o `/etc/cloud/templates/hosts.debian.tmpl`.
+   Ojo: `cloud-init` (`manage_etc_hosts: True`) reescribe `/etc/hosts` al reiniciar, así que esta línea manual no sobrevive a un reinicio. La forma persistente, contenida dentro de la VM, es el **paso obligatorio** de la sección 14 (`/etc/cloud/templates/hosts.debian.tmpl`).
 3. **Instalar `devtools`** en `dev-agents` (el repo `homelab/homelab-devtools` es Private, por eso se usa `GITLAB_DEVTOOLS_READ_PACKAGE_TOKEN`):
    ```bash
    read -rsp "GITLAB_DEVTOOLS_READ_PACKAGE_TOKEN: " GITLAB_TOKEN && echo && \
@@ -392,3 +392,40 @@ Resultado en `dev-agents`:
 - `sudo systemctl start devtools-update.service` → `Result=success`; el journal muestra `devtools[...]: Already up to date (9e2dc6058c0f7cf38f1956c1f6269cd241929431e97562507330f41009fa02e4)` y `Finished devtools-update.service`.
 - `ls -l`: `/usr/local/bin/devtools` `-rwxr-xr-x root root`, `/etc/devtools/config.yaml` `-rw-r--r-- root root`, `/etc/devtools/update.env` `-rw------- root root`, unidades del timer `-rw-r--r-- root root`.
 - Como `ops` (sin root): `cat /etc/devtools/update.env` → `cat: /etc/devtools/update.env: Permission denied`.
+
+---
+
+## 14. Paso obligatorio al recrear `dev-agents`: resolución interna persistente en `/etc/cloud/templates/hosts.debian.tmpl`
+
+**Qué hace:** agrega la línea `10.11.11.81 gitlab.kosmosys.work jenkins.kosmosys.work plane.kosmosys.work` a la plantilla `/etc/cloud/templates/hosts.debian.tmpl` de `dev-agents`, que es el archivo desde el cual `cloud-init` regenera `/etc/hosts`.
+
+**Por qué es obligatorio:** `dev-agents` está fuera de Tailscale y su `/etc/resolv.conf` usa DNS públicos (`1.1.1.1`, `9.9.9.9`), que no conocen los nombres internos `gitlab.kosmosys.work`, `jenkins.kosmosys.work` y `plane.kosmosys.work`. Esos nombres deben resolver a `10.11.11.81` (`devops-core`). Como la imagen usa `manage_etc_hosts: True`, `cloud-init` reescribe `/etc/hosts` desde la plantilla en cada arranque y borra cualquier línea agregada a mano en `/etc/hosts`. Al poner la línea en la plantilla, `cloud-init` la vuelve a escribir en cada regeneración, todo queda contenido dentro de la VM (sin depender de pfSense ni de `/etc/hosts`) y `cloud-init` sigue gestionando normalmente el hostname.
+
+**Si se recrea la VM `dev-agents` (VMID `182`), este paso debe repetirse** después de crear la VM y antes de instalar o actualizar `devtools`, que descarga desde `gitlab.kosmosys.work`.
+
+### Pasos (verificados en vivo)
+
+1. **Agregar la línea a la plantilla** (idempotente: no la duplica si ya existe):
+   ```bash
+   LINE='10.11.11.81 gitlab.kosmosys.work jenkins.kosmosys.work plane.kosmosys.work'
+   grep -qxF "$LINE" /etc/cloud/templates/hosts.debian.tmpl || echo "$LINE" | sudo tee -a /etc/cloud/templates/hosts.debian.tmpl
+   ```
+2. **Regenerar `/etc/hosts` con `cloud-init`** (simula lo que pasa en cada arranque, sin reiniciar la VM):
+   ```bash
+   sudo cloud-init single --name update_etc_hosts --frequency always
+   ```
+3. **Verificar** que la línea quedó en `/etc/hosts` y que los nombres resuelven a `10.11.11.81`:
+   ```bash
+   grep -c '10.11.11.81' /etc/cloud/templates/hosts.debian.tmpl /etc/hosts
+   getent hosts gitlab.kosmosys.work jenkins.kosmosys.work plane.kosmosys.work
+   curl -sI https://gitlab.kosmosys.work | head -n 1
+   ```
+
+### Verificación en vivo (2026-12-27)
+
+- Antes del cambio, `/etc/cloud/templates/hosts.debian.tmpl` no contenía la línea; `/etc/hosts` sí la tenía, agregada a mano.
+- Después del paso 1, `tail -n 1 /etc/cloud/templates/hosts.debian.tmpl` → `10.11.11.81 gitlab.kosmosys.work jenkins.kosmosys.work plane.kosmosys.work`.
+- `sudo cloud-init single --name update_etc_hosts --frequency always` → `Cloud-init v. 22.4.2 running 'single' ...`; `/etc/hosts` regenerado conserva `10.11.11.81 gitlab.kosmosys.work jenkins.kosmosys.work plane.kosmosys.work` (el único cambio respecto del archivo anterior fue una línea en blanco duplicada). Se ejecutó una segunda vez con el mismo resultado.
+- `grep -c '10.11.11.81'` → `/etc/cloud/templates/hosts.debian.tmpl:1` y `/etc/hosts:1` (sin duplicados).
+- `getent hosts` → `10.11.11.81` para `gitlab.kosmosys.work`, `jenkins.kosmosys.work` y `plane.kosmosys.work`.
+- `curl -sI https://gitlab.kosmosys.work` → `HTTP/2 302`.
