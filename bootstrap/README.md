@@ -523,3 +523,31 @@ Huella: `256 SHA256:Q6uAt3pEpuhtyHAWbMo6tpkIRjoTarTtKkeQALI6gMU grok-bot-devops-
   ```
 
 - Con esto queda verificado de punta a punta el SSH Zero Trust del coding bot y se cierra la **Fase 2**.
+
+---
+
+## 17. VM `qa-staging` (VMID `183`) y firewall anti-cheat
+
+**Para qué sirve:** entorno de QA en `Gamesys`, definido en [`qa-staging.tf`](qa-staging.tf) con reglas puntuales en [`firewall.tf`](firewall.tf), aislado de los hipervisores, de pfSense y de la Prod DMZ.
+
+### Verificación en vivo (2026-12-27 03:26 -03)
+
+- **VM:** `qa-staging`, VMID `183`, `10.11.11.83/24`, nodo `Gamesys`, 4 vCPU, 8 GB RAM, 80 GB disco, Debian 12 `bookworm`. Provisionada por Jenkins `homelab-infra-deploy` Build #31 (`SUCCESS`).
+- **Acceso:** solo por LAN, con salto por `devops-core`: `ssh -J ops@100.83.196.69 ops@10.11.11.83`. Tailscale no está instalado.
+- **Base:** `cloud-init status: done`, Grafana Alloy `1.23.0-1` activo, `timedatectl` en `America/Santiago (-03)` con NTP activo.
+- **Docker:** `docker-ce 5:29.10.2` y `docker-compose-plugin 5.8.1`; `docker` y `containerd` `enabled` + `active`; `ops` en el grupo `docker` (`docker ps` verificado sin `sudo`).
+
+**Firewall anti-cheat (Proxmox):**
+
+| Desde | Destino | Resultado |
+| --- | --- | --- |
+| `qa-staging` | Infisical `10.11.11.80:8080` | Permitido (HTTP `200`) |
+| `qa-staging` | GitLab `10.11.11.81:443` | Permitido (HTTP `200`, con SNI) |
+| `qa-staging` | Registry `10.11.11.81:5050/v2/` | Permitido (HTTP `401`) |
+| `qa-staging` | Loki `10.11.11.81:3100/ready` | Permitido (HTTP `200`) |
+| `qa-staging` | Internet `deb.debian.org` | Permitido (HTTP `200`) |
+| `qa-staging` | `Gamesys` `10.11.11.3:8006` | Bloqueado (timeout/DROP) |
+| `qa-staging` | `Prodsys` `10.11.11.19:8006` | Bloqueado (timeout/DROP) |
+| `qa-staging` | pfSense `10.11.11.1:443` | Bloqueado (timeout/DROP) |
+| `qa-staging` | Prod DMZ `10.50.0.1` | Bloqueado (timeout/DROP) |
+| `dev-agents` (`10.11.11.82`) | SSH `10.11.11.83:22` | Bloqueado (timeout/DROP) |
