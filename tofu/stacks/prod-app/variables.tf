@@ -135,3 +135,20 @@ variable "devops_core_internal_ip" {
   type    = string
   default = "10.11.11.81"
 }
+
+variable "proxmox_pool_id" {
+  type    = string
+  default = "apps"
+}
+variable "infisical_admin_email" {
+  type    = string
+  default = "kamal.fontirroig@gmail.com"
+}
+variable "qa_hostname" {
+  type    = string
+  default = ""
+}
+variable "qa_staging_tailscale_ip" {
+  type    = string
+  default = "100.91.79.110"
+}

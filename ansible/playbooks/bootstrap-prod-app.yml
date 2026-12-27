@@ -5,7 +5,7 @@
 # ('cloudflared access ssh') immediately after OpenTofu provisions the VM.
 #
 # Required extra-vars (passed in-memory by Jenkins; never stored in Git):
-#   project_slug, infisical_project_id, infisical_client_id, infisical_client_secret
+#   project_slug, infisical_project_id, infisical_deploy_project_id, infisical_client_id, infisical_client_secret
 # Optional extra-vars (defaults match live homelab-infra):
 #   ops_user (ops), infisical_api_url (http://10.11.11.80:8080),
 #   loki_host (10.11.11.81), devops_core_ip (10.11.11.81), loki_use_auth (false)
@@ -63,6 +63,7 @@
         that:
           - project_slug is defined and (project_slug | regex_search('^[a-z0-9][a-z0-9-]{0,31}$'))
           - infisical_project_id is defined and (infisical_project_id | length > 0)
+          - infisical_deploy_project_id is defined and (infisical_deploy_project_id | length > 0)
           - infisical_api_url is defined and (infisical_api_url | length > 0)
           - loki_host is defined and (loki_host | length > 0)
           - infisical_client_id is defined and (infisical_client_id | length > 0)
@@ -275,7 +276,7 @@
 
     # Strict secret separation:
     # - app-secrets.tmpl reads ONLY "/" (app runtime secrets; never TUNNEL_TOKEN or LOKI_PUSH_TOKEN).
-    # - cloudflared-token.tmpl and loki-token.tmpl read ONLY "/infra".
+    # - cloudflared-token.tmpl and loki-token.tmpl read ONLY app-<slug>-deploy prod:/infra.
     - name: Write Infisical Agent secret rendering templates
       ansible.builtin.copy:
         content: "{{ item.content }}"
@@ -293,10 +294,10 @@
             {{- end }}{% endraw %}
         - name: cloudflared-token.tmpl
           content: |
-            {% raw %}TUNNEL_TOKEN={{- with getSecretByName "{% endraw %}{{ infisical_project_id }}{% raw %}" "prod" "/infra" "TUNNEL_TOKEN" }}{{ .Value }}{{- end }}{% endraw %}
+            {% raw %}TUNNEL_TOKEN={{- with getSecretByName "{% endraw %}{{ infisical_deploy_project_id }}{% raw %}" "prod" "/infra" "TUNNEL_TOKEN" }}{{ .Value }}{{- end }}{% endraw %}
         - name: loki-token.tmpl
           content: |
-            {% raw %}{{- with getSecretByName "{% endraw %}{{ infisical_project_id }}{% raw %}" "prod" "/infra" "LOKI_PUSH_TOKEN" }}{{ .Value }}{{- end }}{% endraw %}
+            {% raw %}{{- with getSecretByName "{% endraw %}{{ infisical_deploy_project_id }}{% raw %}" "prod" "/infra" "LOKI_PUSH_TOKEN" }}{{ .Value }}{{- end }}{% endraw %}
 
     - name: Render Infisical Agent configuration
       ansible.builtin.template:

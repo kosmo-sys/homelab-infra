@@ -1,6 +1,10 @@
 # Cloudflare Zero Trust Tunnel, DNS, and Access for <slug> (Cloudflare provider v5).
 # Matches homelab-infra/bootstrap/dev-agents-ssh.tf conventions.
 
+locals {
+  qa_hostname = var.qa_hostname != "" ? var.qa_hostname : "qa-${var.project_slug}.kosmosys.work"
+}
+
 resource "cloudflare_zero_trust_tunnel_cloudflared" "prod_app" {
   account_id = var.cloudflare_account_id
   name       = "prod-${var.project_slug}"
@@ -46,6 +50,18 @@ resource "cloudflare_dns_record" "prod_app_http" {
   proxied = true
   ttl     = 1
   comment = "Prod HTTP ingress for ${var.project_slug} (managed by OpenTofu)"
+}
+
+# QA DNS-only A record pointing to qa-staging's Tailscale IP (Tailscale-only human access).
+# Per-app record because Cloudflare does not support prefix wildcards (qa-*.kosmosys.work).
+resource "cloudflare_dns_record" "qa_app_http" {
+  zone_id = var.cloudflare_zone_id
+  name    = local.qa_hostname
+  type    = "A"
+  content = var.qa_staging_tailscale_ip
+  proxied = false
+  ttl     = 300
+  comment = "QA HTTP ingress via Tailscale for ${var.project_slug} (managed by OpenTofu)"
 }
 
 resource "cloudflare_dns_record" "prod_app_ssh" {

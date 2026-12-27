@@ -8,7 +8,7 @@ locals {
 }
 
 # Unique ed25519 SSH keypair per Prod VM (never reused across projects).
-# Private key is written into Infisical <slug>-deploy/prod:/ (infisical.tf), never into Git.
+# Private key is written into Infisical app-<slug>-deploy/prod:/ (infisical.tf), never into Git.
 resource "tls_private_key" "vm_ssh" {
   algorithm = "ED25519"
 }
@@ -17,15 +17,19 @@ resource "tls_private_key" "vm_ssh" {
 # and no tunnel token written to the Proxmox host filesystem).
 # Proxmox Firewall (firewall.tf) enforces IN: DROP ALL from creation; after apply, Jenkins
 # bootstraps sshd loopback-only + cloudflared via Proxmox QEMU Guest Agent HTTP API, then
-# runs Ansible exclusively through 'cloudflared access ssh'.
+# runs Ansible exclusively through 'cloudflared access ssh', verifies SSH/tunnel, and stops
+# the VM with onboot=0. promote-prod starts it and sets onboot=1 on successful promotion;
+# ignore_changes = [started, on_boot] ensures later OpenTofu runs never power it off or
+# revert autostart.
 resource "proxmox_virtual_environment_vm" "prod_app" {
   name        = local.vm_name
   node_name   = var.node
   vm_id       = var.vm_id
+  pool_id     = var.proxmox_pool_id
   description = "Isolated Prod VM for ${var.project_slug} (VLAN 50 / prod-isolated, managed by OpenTofu)"
   tags        = ["prod", "vlan50", "app-${var.project_slug}", "managed-by-tofu"]
 
-  on_boot = true
+  on_boot = false
   started = true
 
   agent {
@@ -49,7 +53,7 @@ resource "proxmox_virtual_environment_vm" "prod_app" {
 
   scsi_hardware = "virtio-scsi-single"
 
-  # scsi0: OS + Docker Engine + images
+  # scsi0: OS + Docker Engine + images (excluded from backups; recreatable from GitOps)
   disk {
     datastore_id = var.datastore_id
     interface    = "scsi0"
@@ -57,10 +61,11 @@ resource "proxmox_virtual_environment_vm" "prod_app" {
     discard      = "on"
     iothread     = true
     ssd          = true
+    backup       = false
   }
 
   # scsi1: Dedicated local DB / persistent app data mounted at /var/lib/app-data.
-  # Online resize: increase var.data_disk_gb -> tofu apply -> ansible resize-db-disk.yml.
+  # Included in weekly Proxmox Backup Server job; online resize via tofu apply + resize-db-disk.yml.
   disk {
     datastore_id = var.datastore_id
     interface    = "scsi1"
@@ -68,6 +73,7 @@ resource "proxmox_virtual_environment_vm" "prod_app" {
     discard      = "on"
     iothread     = true
     ssd          = true
+    backup       = true
   }
 
   network_device {
@@ -106,5 +112,6 @@ resource "proxmox_virtual_environment_vm" "prod_app" {
 
   lifecycle {
     prevent_destroy = false
+    ignore_changes  = [started, on_boot]
   }
 }

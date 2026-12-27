@@ -213,3 +213,32 @@ variable "loki_push_token" {
   sensitive   = true
   default     = ""
 }
+
+variable "proxmox_pool_id" {
+  description = "Proxmox resource pool for Prod app VMs."
+  type        = string
+  default     = "apps"
+}
+
+variable "infisical_admin_email" {
+  description = "Infisical user email added as admin of both app-<slug> and app-<slug>-deploy."
+  type        = string
+  default     = "kamal.fontirroig@gmail.com"
+}
+
+
+variable "qa_hostname" {
+  description = "Optional QA hostname override (defaults to qa-<project_slug>.kosmosys.work)."
+  type        = string
+  default     = ""
+  validation {
+    condition     = var.qa_hostname == "" || can(regex("^qa-[a-z0-9-]+\\.kosmosys\\.work$", var.qa_hostname))
+    error_message = "qa_hostname must be empty or match qa-<slug>.kosmosys.work."
+  }
+}
+
+variable "qa_staging_tailscale_ip" {
+  description = "Tailscale IPv4 of qa-staging for DNS-only QA A records."
+  type        = string
+  default     = "100.91.79.110"
+}

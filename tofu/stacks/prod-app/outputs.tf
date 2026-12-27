@@ -75,3 +75,7 @@ output "cloudflare_tunnel_token" {
   value     = module.prod_app_vm.cloudflare_tunnel_token
   sensitive = true
 }
+
+output "qa_hostname" {
+  value = module.prod_app_vm.qa_hostname
+}

@@ -25,6 +25,7 @@ module "prod_app_vm" {
 
   project_slug                      = var.project_slug
   node                              = var.node
+  proxmox_pool_id                   = var.proxmox_pool_id
   template_vm_id                    = var.template_vm_id
   vm_id                             = var.vm_id
   vlan_tag                          = var.vlan_tag
@@ -42,6 +43,8 @@ module "prod_app_vm" {
   db_engine                         = var.db_engine
   expose_public_http                = var.expose_public_http
   prod_hostname                     = var.prod_hostname
+  qa_hostname                       = var.qa_hostname
+  qa_staging_tailscale_ip           = var.qa_staging_tailscale_ip
   ssh_hostname                      = var.ssh_hostname
   infisical_internal_ip             = var.infisical_internal_ip
   devops_core_internal_ip           = var.devops_core_internal_ip
@@ -49,6 +52,7 @@ module "prod_app_vm" {
   cloudflare_zone_id                = var.cloudflare_zone_id
   cloudflare_allow_humano_policy_id = var.cloudflare_allow_humano_policy_id
   infisical_organization_id         = var.infisical_organization_id
+  infisical_admin_email             = var.infisical_admin_email
   jenkins_infra_identity_id         = var.jenkins_infra_identity_id
   loki_push_token                   = var.loki_push_token
 }

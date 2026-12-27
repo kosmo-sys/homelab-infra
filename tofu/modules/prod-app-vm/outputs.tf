@@ -78,3 +78,7 @@ output "cloudflare_tunnel_token" {
   value     = data.cloudflare_zero_trust_tunnel_cloudflared_token.prod_app.token
   sensitive = true
 }
+
+output "qa_hostname" {
+  value = local.qa_hostname
+}

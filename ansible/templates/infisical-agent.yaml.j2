@@ -28,7 +28,7 @@ templates:
         command: "/usr/local/sbin/homelab-reload-app.sh"
         timeout: 60
 
-  # 2. Cloudflare Tunnel token (from "/infra") -> tmpfs /run/cloudflared/token.env
+  # 2. Cloudflare Tunnel token (from app-<slug>-deploy prod:/infra) -> tmpfs /run/cloudflared/token.env
   - source-path: "/etc/infisical/templates/cloudflared-token.tmpl"
     destination-path: "/run/cloudflared/token.env"
     config:
@@ -38,7 +38,7 @@ templates:
         timeout: 30
 {% if loki_use_auth | default(false) | bool %}
 
-  # 3. Optional Loki push token (from "/infra") -> tmpfs /run/alloy/loki.token
+  # 3. Optional Loki push token (from app-<slug>-deploy prod:/infra) -> tmpfs /run/alloy/loki.token
   - source-path: "/etc/infisical/templates/loki-token.tmpl"
     destination-path: "/run/alloy/loki.token"
     config:
