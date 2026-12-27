@@ -298,7 +298,7 @@ tofu apply   # 8 added, 2 changed, 0 destroyed
 
 ## 12. VM `dev-agents` y SSH Zero Trust de 2 capas (`ssh-dev.kosmosys.work`)
 
-**Qué hace:** aprovisiona la VM compartida `dev-agents` (`Gamesys`, VMID `182`, `10.11.11.82`, 4 vCPU, 8 GB RAM, 80 GB disco) fuera de Tailscale, expone su SSH únicamente vía **Cloudflare Tunnel (`dev-agents`) + Cloudflare Access (`ssh-dev.kosmosys.work`)**, y cierra todo acceso SSH directo por LAN/Tailscale.
+**Qué hace:** aprovisiona la VM compartida `dev-agents` (`Gamesys`, VMID `182`, `10.11.11.82`, 4 vCPU, 4 GB RAM con ballooning (mínimo 2 GB) desde Build #32, 80 GB disco) fuera de Tailscale, expone su SSH únicamente vía **Cloudflare Tunnel (`dev-agents`) + Cloudflare Access (`ssh-dev.kosmosys.work`)**, y cierra todo acceso SSH directo por LAN/Tailscale.
 
 **Para qué sirve:** aislar el workspace donde trabajan agentes de código (ejecutan `npm install`, builds y tests arbitrarios) del plano administrativo (`Prodsys`, `Gamesys`, pfSense UI, `infisical`, `devops-core`) y de Prod DMZ (`VLAN 50`). Permite desconectar bots de Tailscale sin perder acceso controlado a `dev-agents`.
 
@@ -591,3 +591,18 @@ Si `/etc/resolv.conf` sigue siendo un archivo normal generado por Tailscale, res
 | Dentro de contenedores | `gitlab` resolvió `github.com` y `jenkins.kosmosys.work`; `jenkins` resolvió `gitlab.kosmosys.work`, `registry-1.docker.io` y `github.com`; `plane-api-1` resolvió `github.com` | `infisical-backend` resolvió `github.com` |
 | `ExtServers` | `gitlab`, `jenkins`, `grafana` y `plane-api-1`: `1.1.1.1` y `9.9.9.9` | `infisical-backend` e `infisical-caddy`: `1.1.1.1` y `9.9.9.9` |
 | Servicios | `gitlab` `healthy`; HTTPS `200` en GitLab, Jenkins, Grafana y Plane; los 19 contenedores arriba | `/api/status` y `/` HTTP `200`; los 4 contenedores arriba, `infisical-db` e `infisical-redis` `healthy` |
+
+## 19. RAM de `dev-agents` y `qa-staging` a 4 GB con ballooning (Build #32)
+
+**Qué hace:** baja la RAM de `dev-agents` (VMID `182`) y `qa-staging` (VMID `183`) en `Gamesys` de `8192` a `4096` MB y activa ballooning con mínimo `2048` MB (`memory { dedicated = 4096, floating = 2048 }` en [`dev-agents.tf`](dev-agents.tf) y [`qa-staging.tf`](qa-staging.tf), commit `26ce522`).
+
+**Por qué:** al levantar `qa-staging` con 8 GB, `Gamesys` se quedó sin RAM junto a `devops-core` (12 GB), `dev-agents` (8 GB) y las demás VMs encendidas, y el kernel mató `devops-core` por OOM. Con 4 GB cada una, y ballooning para ceder RAM cuando no la usan, las tres VMs del pipeline caben con margen.
+
+**Verificado en vivo (2026-12-27 03:56 -03):**
+
+- Jenkins `homelab-infra-deploy` Build #32: `SUCCESS`. Plan `0 to add, 2 to change, 0 to destroy`; `Apply complete! Resources: 0 added, 2 changed, 0 destroyed` (03:52 -03).
+- El apply reinició ambas VMs: apagado limpio y arranque a las 03:51 -03. No hizo falta un reinicio manual posterior.
+- Al arrancar, el kernel de ambas vio `Memory: 3125784K/4193760K available`, es decir 4096 MB.
+- `free -h` en `dev-agents`: `Mem: 3.8Gi` total (`480Mi` usados). En `qa-staging`: `Mem: 3.8Gi` total (`444Mi` usados). Ninguna sigue en `7.8Gi`.
+- Justo después del arranque el total visible bajó temporalmente a `3.3Gi` y fue subiendo hasta `3.8Gi` en pocos minutos, por el balloon (`virtio_balloon` cargado en ambas).
+- Tras el reinicio, `docker`, `cloudflared`, `devtools-update.timer` y `alloy` quedaron `active` en `dev-agents`, y `docker` y `alloy` `active` en `qa-staging`.
