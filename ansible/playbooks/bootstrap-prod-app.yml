@@ -1,0 +1,469 @@
+---
+# Post-boot hardening & wiring for an isolated Prod VM on VLAN 50.
+# Zero external Ansible Galaxy collections required (pure ansible.builtin).
+# Invoked by Jenkins (infra-provision-prod) via Cloudflare Zero Trust SSH
+# ('cloudflared access ssh') immediately after OpenTofu provisions the VM.
+#
+# Required extra-vars (passed in-memory by Jenkins; never stored in Git):
+#   project_slug, infisical_project_id, infisical_client_id, infisical_client_secret
+# Optional extra-vars (defaults match live homelab-infra):
+#   ops_user (ops), infisical_api_url (http://10.11.11.80:8080),
+#   loki_host (10.11.11.81), devops_core_ip (10.11.11.81), loki_use_auth (false)
+
+- name: Bootstrap and harden isolated Prod App VM
+  hosts: prod_app
+  become: true
+  gather_facts: true
+
+  vars:
+    ops_user: ops
+    app_env: prod
+    app_deploy_dir: "/opt/{{ project_slug }}"
+    app_data_dir: "/var/lib/app-data"
+    infisical_api_url: "http://10.11.11.80:8080"
+    loki_host: "10.11.11.81"
+    devops_core_ip: "10.11.11.81"
+    loki_use_auth: false
+    data_disk_by_id: "/dev/disk/by-id/scsi-0QEMU_QEMU_HARDDISK_drive-scsi1"
+    data_disk_fallback: "/dev/sdb"
+
+  tasks:
+    - name: Set timezone America/Santiago so logs and cron use local time
+      ansible.builtin.command: timedatectl set-timezone America/Santiago
+      changed_when: false
+
+    - name: Persist /etc/timezone as America/Santiago
+      ansible.builtin.copy:
+        content: "America/Santiago\n"
+        dest: /etc/timezone
+        owner: root
+        group: root
+        mode: "0644"
+
+    # Prod VMs on VLAN 50 are outside Tailscale (must keep running if Tailscale is down).
+    # Public DNS resolves gitlab.kosmosys.work to the Tailscale IP of devops-core.
+    # Map it to the LAN IP so the Container Registry (:5050) and JWT auth realm (:443) work.
+    # cloud-init (manage_etc_hosts: true) regenerates /etc/hosts from the template on boot.
+    - name: Persist LAN mapping for gitlab.kosmosys.work in cloud-init hosts template
+      ansible.builtin.lineinfile:
+        path: /etc/cloud/templates/hosts.debian.tmpl
+        line: "{{ devops_core_ip }} gitlab.kosmosys.work"
+        insertafter: EOF
+        state: present
+
+    - name: Persist LAN mapping for gitlab.kosmosys.work in /etc/hosts
+      ansible.builtin.lineinfile:
+        path: /etc/hosts
+        line: "{{ devops_core_ip }} gitlab.kosmosys.work"
+        insertafter: EOF
+        state: present
+
+    - name: Verify required bootstrap variables are provided
+      ansible.builtin.assert:
+        that:
+          - project_slug is defined and (project_slug | regex_search('^[a-z0-9][a-z0-9-]{0,31}$'))
+          - infisical_project_id is defined and (infisical_project_id | length > 0)
+          - infisical_api_url is defined and (infisical_api_url | length > 0)
+          - loki_host is defined and (loki_host | length > 0)
+          - infisical_client_id is defined and (infisical_client_id | length > 0)
+          - infisical_client_secret is defined and (infisical_client_secret | length > 0)
+        fail_msg: "Missing required bootstrap variables for prod-{{ project_slug | default('unknown') }}"
+
+    - name: Install required base packages (disk resize utils, curl, jq, age)
+      ansible.builtin.apt:
+        name:
+          - ca-certificates
+          - curl
+          - gnupg
+          - cloud-guest-utils
+          - e2fsprogs
+          - parted
+          - jq
+          - age
+          - fail2ban
+        state: present
+        update_cache: true
+
+    # --- Ensure cloudflared is installed (started on first boot via Proxmox QEMU Guest Agent API) ---
+    - name: Check if cloudflared is already installed
+      ansible.builtin.command: which cloudflared
+      register: cloudflared_bin
+      failed_when: false
+      changed_when: false
+
+    - name: Install cloudflared from official Cloudflare apt repository
+      ansible.builtin.shell: |
+        set -euo pipefail
+        install -m 0755 -d /usr/share/keyrings
+        curl -fsSL https://pkg.cloudflare.com/cloudflare-main.gpg -o /usr/share/keyrings/cloudflare-main.gpg
+        echo "deb [signed-by=/usr/share/keyrings/cloudflare-main.gpg] https://pkg.cloudflare.com/cloudflared bookworm main" > /etc/apt/sources.list.d/cloudflared.list
+        apt-get update
+        apt-get install -y cloudflared
+      args:
+        executable: /bin/bash
+      when: cloudflared_bin.rc != 0
+
+    # --- Install Infisical CLI / Agent from official GitHub Release .deb with SHA-256 verification ---
+    # (artifacts-cli.infisical.com apt repo returned 403; mirrors Dockerfile.jenkins convention)
+    - name: Check if infisical CLI is already installed
+      ansible.builtin.command: which infisical
+      register: infisical_bin
+      failed_when: false
+      changed_when: false
+
+    - name: Install infisical CLI (.deb from GitHub Releases with SHA-256 verification)
+      ansible.builtin.shell: |
+        set -euo pipefail
+        test "$(dpkg --print-architecture)" = "amd64"
+        ver="$(curl -fsSL https://api.github.com/repos/Infisical/cli/releases/latest | jq -r .tag_name)"
+        ver="${ver#v}"
+        tmpdir="$(mktemp -d)"
+        trap 'rm -rf "$tmpdir"' EXIT
+        cd "$tmpdir"
+        curl -fsSL -o infisical.deb "https://github.com/Infisical/cli/releases/download/v${ver}/infisical_${ver}_linux_amd64.deb"
+        curl -fsSL -o checksums.txt "https://github.com/Infisical/cli/releases/download/v${ver}/checksums.txt"
+        expected="$(awk -v f="infisical_${ver}_linux_amd64.deb" '$2 == f { print $1 }' checksums.txt)"
+        echo "${expected}  infisical.deb" | sha256sum -c -
+        apt-get install -y "${tmpdir}/infisical.deb"
+      args:
+        executable: /bin/bash
+      when: infisical_bin.rc != 0
+
+    - name: Ensure ops user exists with docker group membership
+      ansible.builtin.user:
+        name: "{{ ops_user }}"
+        shell: /bin/bash
+        groups:
+          - docker
+        append: true
+        create_home: true
+
+    - name: Install scoped sudoers policy for ops
+      ansible.builtin.template:
+        src: ../templates/ops-sudoers.j2
+        dest: "/etc/sudoers.d/90-{{ ops_user }}-homelab"
+        owner: root
+        group: root
+        mode: "0440"
+        validate: "/usr/sbin/visudo -cf %s"
+
+    # --- Dual-disk scsi1 setup (/var/lib/app-data, mounted by UUID) ---
+    - name: Resolve dedicated data disk device (prefer stable QEMU scsi1 by-id)
+      ansible.builtin.shell: |
+        set -euo pipefail
+        if [ -b "{{ data_disk_by_id }}" ]; then
+          readlink -f "{{ data_disk_by_id }}"
+        else
+          readlink -f "{{ data_disk_fallback }}"
+        fi
+      args:
+        executable: /bin/bash
+      register: resolved_data_disk
+      changed_when: false
+
+    - name: Ensure GPT partition 1 and ext4 filesystem exist on scsi1
+      ansible.builtin.shell: |
+        set -euo pipefail
+        DEV="{{ resolved_data_disk.stdout }}"
+        PART="${DEV}1"
+        if [ ! -b "$PART" ]; then
+          parted -s "$DEV" mklabel gpt
+          parted -s "$DEV" mkpart primary ext4 0% 100%
+          partprobe "$DEV" || true
+          udevadm settle || sleep 2
+        fi
+        if ! blkid -o value -s TYPE "$PART" | grep -qx ext4; then
+          mkfs.ext4 -F -L app-data "$PART"
+        fi
+        blkid -o value -s UUID "$PART"
+      args:
+        executable: /bin/bash
+      register: scsi1_uuid
+
+    - name: Ensure /var/lib/app-data mountpoint exists
+      ansible.builtin.file:
+        path: "{{ app_data_dir }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Persist scsi1 mount by UUID in /etc/fstab
+      ansible.builtin.lineinfile:
+        path: /etc/fstab
+        regexp: '\s+{{ app_data_dir | regex_escape() }}\s+'
+        line: "UUID={{ scsi1_uuid.stdout | trim }} {{ app_data_dir }} ext4 defaults,noatime 0 2"
+        state: present
+
+    - name: Mount /var/lib/app-data
+      ansible.builtin.command: "mount {{ app_data_dir }}"
+      register: mount_res
+      failed_when: mount_res.rc != 0 and ('already mounted' not in (mount_res.stderr | default('')))
+      changed_when: mount_res.rc == 0
+
+    # --- Persistent tmpfs runtime directories (survive VM reboots) ---
+    - name: Install systemd-tmpfiles config for /run/* runtime secret directories
+      ansible.builtin.template:
+        src: ../templates/homelab-runtime.tmpfiles.j2
+        dest: /etc/tmpfiles.d/homelab-runtime.conf
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Create runtime tmpfs directories via systemd-tmpfiles
+      ansible.builtin.command: systemd-tmpfiles --create /etc/tmpfiles.d/homelab-runtime.conf
+      changed_when: false
+
+    - name: Create app data, deployment, and Infisical directories
+      ansible.builtin.file:
+        path: "{{ item.path }}"
+        state: directory
+        owner: "{{ item.owner }}"
+        group: "{{ item.group }}"
+        mode: "{{ item.mode }}"
+      loop:
+        - { path: "{{ app_data_dir }}/db", owner: "{{ ops_user }}", group: "{{ ops_user }}", mode: "0750" }
+        - { path: "{{ app_data_dir }}/backups", owner: "{{ ops_user }}", group: "{{ ops_user }}", mode: "0750" }
+        - { path: "{{ app_deploy_dir }}", owner: "{{ ops_user }}", group: "{{ ops_user }}", mode: "0755" }
+        - { path: "/etc/infisical/templates", owner: "root", group: "root", mode: "0700" }
+        - { path: "/etc/systemd/system/docker.service.d", owner: "root", group: "root", mode: "0755" }
+
+    # Align with homelab-pipelines render-deploy-compose.py & remote-deploy.sh:
+    # compose.yaml reads <deploy_dir>/.env.runtime, which symlinks to tmpfs /run/app/.env.runtime
+    # so secrets remain in RAM only while matching the pipeline's exact contract.
+    - name: Symlink <deploy_dir>/.env.runtime -> /run/app/.env.runtime (tmpfs)
+      ansible.builtin.file:
+        src: /run/app/.env.runtime
+        dest: "{{ app_deploy_dir }}/.env.runtime"
+        state: link
+        force: true
+
+    - name: Install safe secret-rotation app reload helper script
+      ansible.builtin.template:
+        src: ../templates/homelab-reload-app.sh.j2
+        dest: /usr/local/sbin/homelab-reload-app.sh
+        owner: root
+        group: root
+        mode: "0750"
+
+    - name: Install boot-time wait-for-secrets helper script
+      ansible.builtin.template:
+        src: ../templates/homelab-wait-secrets.sh.j2
+        dest: /usr/local/sbin/homelab-wait-secrets.sh
+        owner: root
+        group: root
+        mode: "0750"
+
+    # --- Infisical Agent (root:root 0600 credentials, tmpfs secret rendering) ---
+    - name: Write Infisical Universal Auth client-id (root:root 0600)
+      ansible.builtin.copy:
+        content: "{{ infisical_client_id }}"
+        dest: /etc/infisical/client-id
+        owner: root
+        group: root
+        mode: "0600"
+      no_log: true
+
+    - name: Write Infisical Universal Auth client-secret (root:root 0600)
+      ansible.builtin.copy:
+        content: "{{ infisical_client_secret }}"
+        dest: /etc/infisical/client-secret
+        owner: root
+        group: root
+        mode: "0600"
+      no_log: true
+
+    # Strict secret separation:
+    # - app-secrets.tmpl reads ONLY "/" (app runtime secrets; never TUNNEL_TOKEN or LOKI_PUSH_TOKEN).
+    # - cloudflared-token.tmpl and loki-token.tmpl read ONLY "/infra".
+    - name: Write Infisical Agent secret rendering templates
+      ansible.builtin.copy:
+        content: "{{ item.content }}"
+        dest: "/etc/infisical/templates/{{ item.name }}"
+        owner: root
+        group: root
+        mode: "0600"
+      loop:
+        - name: app-secrets.tmpl
+          content: |
+            {% raw %}{{- with secret "{% endraw %}{{ infisical_project_id }}{% raw %}" "prod" "/" }}
+            {{- range . }}
+            {{ .Key }}={{ .Value }}
+            {{- end }}
+            {{- end }}{% endraw %}
+        - name: cloudflared-token.tmpl
+          content: |
+            {% raw %}TUNNEL_TOKEN={{- with getSecretByName "{% endraw %}{{ infisical_project_id }}{% raw %}" "prod" "/infra" "TUNNEL_TOKEN" }}{{ .Value }}{{- end }}{% endraw %}
+        - name: loki-token.tmpl
+          content: |
+            {% raw %}{{- with getSecretByName "{% endraw %}{{ infisical_project_id }}{% raw %}" "prod" "/infra" "LOKI_PUSH_TOKEN" }}{{ .Value }}{{- end }}{% endraw %}
+
+    - name: Render Infisical Agent configuration
+      ansible.builtin.template:
+        src: ../templates/infisical-agent.yaml.j2
+        dest: /etc/infisical/agent-config.yaml
+        owner: root
+        group: root
+        mode: "0600"
+      notify: Restart infisical-agent
+
+    - name: Install infisical-agent systemd service unit
+      ansible.builtin.template:
+        src: ../templates/infisical-agent.service.j2
+        dest: /etc/systemd/system/infisical-agent.service
+        owner: root
+        group: root
+        mode: "0644"
+      notify:
+        - Reload systemd
+        - Restart infisical-agent
+
+    - name: Install homelab-wait-secrets systemd unit (gates docker.service after reboot)
+      ansible.builtin.template:
+        src: ../templates/homelab-wait-secrets.service.j2
+        dest: /etc/systemd/system/homelab-wait-secrets.service
+        owner: root
+        group: root
+        mode: "0644"
+      notify: Reload systemd
+
+    - name: Install docker.service drop-in so Docker waits for /run/app/.env.runtime on reboot
+      ansible.builtin.template:
+        src: ../templates/docker-wait-infisical.conf.j2
+        dest: /etc/systemd/system/docker.service.d/10-wait-infisical.conf
+        owner: root
+        group: root
+        mode: "0644"
+      notify: Reload systemd
+
+    - name: Reload systemd daemon before starting services
+      ansible.builtin.systemd:
+        daemon_reload: true
+
+    - name: Ensure Infisical Agent systemd service is enabled and running
+      ansible.builtin.systemd:
+        name: infisical-agent
+        enabled: true
+        state: started
+
+    - name: Enable homelab-wait-secrets.service for subsequent reboots
+      ansible.builtin.systemd:
+        name: homelab-wait-secrets
+        enabled: true
+
+    - name: Wait for Infisical Agent to render /run/cloudflared/token.env
+      ansible.builtin.wait_for:
+        path: /run/cloudflared/token.env
+        state: present
+        timeout: 60
+
+    - name: Wait for Infisical Agent to render /run/app/.env.runtime
+      ansible.builtin.wait_for:
+        path: /run/app/.env.runtime
+        state: present
+        timeout: 60
+
+    - name: Enforce permissions on /run/app/.env.runtime (0640 root:{{ ops_user }})
+      ansible.builtin.file:
+        path: /run/app/.env.runtime
+        owner: root
+        group: "{{ ops_user }}"
+        mode: "0640"
+
+    # --- Grafana Alloy (Loki push-only) ---
+    - name: Render Grafana Alloy configuration
+      ansible.builtin.template:
+        src: ../templates/alloy-config.alloy.j2
+        dest: /etc/alloy/config.alloy
+        owner: root
+        group: alloy
+        mode: "0640"
+      notify: Restart alloy
+
+    - name: Ensure Grafana Alloy service is enabled and running
+      ansible.builtin.systemd:
+        name: alloy
+        enabled: true
+        state: started
+
+    # --- fail2ban systemd backend (Debian 12 uses journald, no /var/log/auth.log) ---
+    - name: Configure fail2ban to use systemd journal backend
+      ansible.builtin.copy:
+        content: |
+          [sshd]
+          backend = systemd
+        dest: /etc/fail2ban/jail.d/sshd-backend-systemd.local
+        owner: root
+        group: root
+        mode: "0644"
+      notify: Restart fail2ban
+
+    - name: Ensure fail2ban service is enabled and running
+      ansible.builtin.systemd:
+        name: fail2ban
+        enabled: true
+        state: started
+
+    # --- Layer 2 SSH Hardening (applied on first boot via QEMU Guest Agent; enforced here) ---
+    - name: Ensure hardened sshd drop-in (ListenAddress 127.0.0.1, non-root, key-only)
+      ansible.builtin.template:
+        src: ../templates/sshd_hardened.conf.j2
+        dest: /etc/ssh/sshd_config.d/99-homelab-hardening.conf
+        owner: root
+        group: root
+        mode: "0644"
+        validate: "/usr/sbin/sshd -t -f %s"
+      notify: Reload sshd
+
+    # --- Switch cloudflared from first-boot file token to tmpfs (/run/cloudflared/token.env) ---
+    # Done LAST and restarted with a 3-second systemd-run delay so this SSH-over-cloudflared
+    # Ansible session exits cleanly before cloudflared reconnects and deletes bootstrap-token.env.
+    - name: Install production cloudflared systemd service unit (reads token from tmpfs)
+      ansible.builtin.template:
+        src: ../templates/cloudflared.service.j2
+        dest: /etc/systemd/system/cloudflared.service
+        owner: root
+        group: root
+        mode: "0644"
+      register: cloudflared_unit
+
+    - name: Check if first-boot /etc/cloudflared/bootstrap-token.env still exists
+      ansible.builtin.stat:
+        path: /etc/cloudflared/bootstrap-token.env
+      register: bootstrap_token_stat
+
+    - name: Reload systemd after updating cloudflared.service
+      ansible.builtin.systemd:
+        daemon_reload: true
+      when: cloudflared_unit.changed
+
+    - name: Schedule safe delayed cloudflared restart and removal of bootstrap-token.env
+      ansible.builtin.command: >-
+        systemd-run --on-active=3s --unit=homelab-cloudflared-cutover
+        /bin/sh -c 'systemctl restart cloudflared && rm -f /etc/cloudflared/bootstrap-token.env'
+      when: cloudflared_unit.changed or bootstrap_token_stat.stat.exists
+
+  handlers:
+    - name: Reload systemd
+      ansible.builtin.systemd:
+        daemon_reload: true
+
+    - name: Restart infisical-agent
+      ansible.builtin.systemd:
+        name: infisical-agent
+        state: restarted
+
+    - name: Restart alloy
+      ansible.builtin.systemd:
+        name: alloy
+        state: restarted
+
+    - name: Restart fail2ban
+      ansible.builtin.systemd:
+        name: fail2ban
+        state: restarted
+
+    - name: Reload sshd
+      ansible.builtin.systemd:
+        name: ssh
+        state: reloaded

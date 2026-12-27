@@ -85,3 +85,11 @@ Infraestructura como código (OpenTofu, Docker Compose, scripts de bootstrap) de
 ## Regla de secretos
 
 Nunca se suben secretos a este repo (`.gitignore` bloquea `*.tfvars`, `*.tfstate*` y `.env`). Las llaves reales viven en **Infisical** (`https://infisical.kosmosys.work`, proyecto `platform-infra`) o en archivos `.env` locales dentro de cada VM (`chmod 600`).
+
+## Aprovisionamiento de VMs de Producción (VLAN 50)
+
+> **Estado:** validado sintácticamente (`tofu validate` y `ansible-playbook --syntax-check`), aún no ejecutado en vivo. Vive fuera de `bootstrap/` para que `homelab-infra-deploy` nunca lo aplique.
+
+- **Módulo y stack OpenTofu** (`tofu/modules/prod-app-vm/`, `tofu/stacks/prod-app/`): crea VM aislada en VLAN 50 (doble disco `scsi0`/`scsi1`, firewall `IN: DROP ALL` y `OUT` puntual a Infisical `:8080`, Loki `:3100`, Registry `:5050` y GitLab HTTPS `:443`), túnel/DNS/Access en Cloudflare y bóvedas separadas `<slug>` y `<slug>-deploy` en Infisical (identidad por VM con rol organizacional `no-access`). Usa únicamente el token API existente de Proxmox (`PROXMOX_PRODSYS_TOKEN`), sin SSH al host Proxmox ni datastore `snippets`.
+- **Bootstrap Ansible** (`ansible/playbooks/bootstrap-prod-app.yml`, `ansible/playbooks/resize-db-disk.yml`): el primer arranque de `cloudflared` y el bloqueo de `sshd` a `127.0.0.1` se realizan vía Proxmox QEMU Guest Agent HTTP API; luego Ansible entra solo por `cloudflared access ssh`, monta `scsi1` en `/var/lib/app-data`, configura `infisical-agent` en `tmpfs` (separando `/` de `/infra`), ordena `docker.service` tras `infisical-agent`, configura `fail2ban` con `backend = systemd` y pasa `cloudflared` a `tmpfs`.
+- **Validador de `infra.yaml`** (`scripts/render-project-tfvars.py`): valida invariantes y genera `.tfvars.json` determinístico para `tofu/stacks/prod-app/`.

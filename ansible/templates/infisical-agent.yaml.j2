@@ -1,0 +1,49 @@
+# Managed by Ansible — Infisical Agent for prod-{{ project_slug }}
+# Credentials in /etc/infisical/ are owned by root:root (0600).
+# Secrets are rendered ONLY into tmpfs (/run/app, /run/cloudflared, /run/alloy) — never on disk.
+# {{ app_deploy_dir }}/.env.runtime is a symlink to /run/app/.env.runtime for homelab-pipelines compatibility.
+
+infisical:
+  address: "{{ infisical_api_url }}"
+
+auth:
+  type: "universal-auth"
+  config:
+    client-id: "/etc/infisical/client-id"
+    client-secret: "/etc/infisical/client-secret"
+    remove_client_secret_on_read: false
+
+sinks:
+  - type: "file"
+    config:
+      path: "/run/infisical/access-token"
+
+templates:
+  # 1. Runtime app secrets (ONLY from "/" — never TUNNEL_TOKEN or LOKI_PUSH_TOKEN)
+  - source-path: "/etc/infisical/templates/app-secrets.tmpl"
+    destination-path: "/run/app/.env.runtime"
+    config:
+      polling-interval: "30s"
+      execute:
+        command: "/usr/local/sbin/homelab-reload-app.sh"
+        timeout: 60
+
+  # 2. Cloudflare Tunnel token (from "/infra") -> tmpfs /run/cloudflared/token.env
+  - source-path: "/etc/infisical/templates/cloudflared-token.tmpl"
+    destination-path: "/run/cloudflared/token.env"
+    config:
+      polling-interval: "300s"
+      execute:
+        command: "systemctl try-restart cloudflared"
+        timeout: 30
+{% if loki_use_auth | default(false) | bool %}
+
+  # 3. Optional Loki push token (from "/infra") -> tmpfs /run/alloy/loki.token
+  - source-path: "/etc/infisical/templates/loki-token.tmpl"
+    destination-path: "/run/alloy/loki.token"
+    config:
+      polling-interval: "300s"
+      execute:
+        command: "systemctl try-restart alloy"
+        timeout: 30
+{% endif %}

@@ -1,0 +1,16 @@
+[Unit]
+Description=Cloudflare Zero Trust Tunnel (prod-{{ project_slug }})
+After=network-online.target systemd-tmpfiles-setup.service infisical-agent.service
+Wants=network-online.target infisical-agent.service
+ConditionPathExists=/run/cloudflared/token.env
+
+[Service]
+Type=simple
+User=root
+EnvironmentFile=/run/cloudflared/token.env
+ExecStart=/usr/bin/cloudflared tunnel --no-autoupdate run
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target

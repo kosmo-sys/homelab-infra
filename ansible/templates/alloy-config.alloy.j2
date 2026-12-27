@@ -1,0 +1,60 @@
+// Managed by Ansible — Grafana Alloy for prod-{{ project_slug }}
+// Ships Docker container logs from this Prod VM to Loki on devops-core (TCP 3100, push-only).
+
+discovery.docker "containers" {
+  host             = "unix:///var/run/docker.sock"
+  refresh_interval = "15s"
+}
+
+discovery.relabel "container_labels" {
+  targets = discovery.docker.containers.targets
+
+  rule {
+    source_labels = ["__meta_docker_container_name"]
+    regex         = "/(.*)"
+    target_label  = "container"
+  }
+
+  rule {
+    source_labels = ["__meta_docker_container_label_com_docker_compose_service"]
+    target_label  = "service"
+  }
+
+  rule {
+    target_label = "project"
+    replacement  = "{{ project_slug }}"
+  }
+
+  rule {
+    target_label = "env"
+    replacement  = "{{ app_env | default('prod') }}"
+  }
+
+  rule {
+    target_label = "host"
+    replacement  = "prod-{{ project_slug }}"
+  }
+}
+
+loki.source.docker "app_logs" {
+  host             = "unix:///var/run/docker.sock"
+  targets          = discovery.relabel.container_labels.output
+  forward_to       = [loki.write.homelab_loki.receiver]
+  refresh_interval = "15s"
+}
+{% if loki_use_auth | default(false) | bool %}
+
+local.file "loki_token" {
+  filename  = "/run/alloy/loki.token"
+  is_secret = true
+}
+{% endif %}
+
+loki.write "homelab_loki" {
+  endpoint {
+    url = "http://{{ loki_host }}:3100/loki/api/v1/push"
+{% if loki_use_auth | default(false) | bool %}
+    bearer_token = local.file.loki_token.content
+{% endif %}
+  }
+}

@@ -1,0 +1,15 @@
+# Managed by Ansible (homelab-infra) — Two-Layer Zero Trust SSH
+# Never bind sshd to 0.0.0.0 on Prod VMs; all SSH enters via outbound cloudflared tunnel.
+ListenAddress 127.0.0.1
+PermitRootLogin no
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+ChallengeResponseAuthentication no
+PubkeyAuthentication yes
+AllowUsers {{ ops_user | default('ops') }}
+MaxAuthTries 3
+X11Forwarding no
+AllowAgentForwarding no
+AllowTcpForwarding local
+ClientAliveInterval 60
+ClientAliveCountMax 3

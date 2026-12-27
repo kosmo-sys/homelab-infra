@@ -1,0 +1,5 @@
+# Managed by Ansible — Ensure Docker does not start app containers after a reboot
+# until infisical-agent has rendered /run/app/.env.runtime in tmpfs.
+[Unit]
+After=infisical-agent.service homelab-wait-secrets.service
+Requires=homelab-wait-secrets.service

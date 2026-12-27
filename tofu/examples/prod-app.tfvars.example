@@ -1,0 +1,23 @@
+# Example non-sensitive tfvars for provisioning a Prod App VM with tofu/stacks/prod-app.
+# Generated automatically in CI by scripts/render-project-tfvars.py from the app's infra.yaml.
+# NEVER put tokens, passwords, or private keys here (injected via TF_VAR_* from Infisical).
+
+project_slug          = "example-app"
+node                  = "prodsys"
+template_vm_id        = 9000
+vm_id                 = 501
+vlan_tag              = 50
+vm_bridge             = "vmbr0"
+vm_ip_cidr            = "10.50.0.21/24"
+vm_gateway            = "10.50.0.1"
+vm_ssh_user           = "ops"
+vm_cores              = 2
+vm_memory_mb          = 2048
+os_disk_gb            = 20
+data_disk_gb          = 20
+datastore_id          = "local-lvm"
+app_port              = 8080
+db_engine             = "postgres"
+expose_public_http    = true
+prod_hostname         = "example-app.kosmosys.work"
+ssh_hostname          = "ssh-prod-example-app.kosmosys.work"

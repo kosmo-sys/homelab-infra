@@ -1,0 +1,5 @@
+# Managed by Ansible — Recreate tmpfs secret directories on every boot
+d /run/app         0750 root {{ ops_user | default('ops') }} -
+d /run/cloudflared 0700 root root -
+d /run/alloy       0750 root alloy -
+d /run/infisical   0700 root root -

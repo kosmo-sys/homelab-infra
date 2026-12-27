@@ -1,0 +1,8 @@
+# Managed by Ansible — Scoped sudo for {{ ops_user | default('ops') }} operational commands.
+Defaults:{{ ops_user | default('ops') }} !requiretty
+
+Cmnd_Alias HOMELAB_RESIZE = /usr/bin/growpart /dev/sd* 1, /usr/sbin/resize2fs /dev/sd*1, /sbin/resize2fs /dev/sd*1
+Cmnd_Alias HOMELAB_COMPOSE = /usr/bin/docker compose -p hl-{{ project_slug }} -f {{ app_deploy_dir }}/compose.yaml *
+Cmnd_Alias HOMELAB_UNITS = /usr/bin/systemctl reload-or-restart infisical-agent, /usr/bin/systemctl status infisical-agent, /usr/bin/systemctl status cloudflared, /usr/bin/systemctl status alloy
+
+{{ ops_user | default('ops') }} ALL=(root) NOPASSWD: HOMELAB_RESIZE, HOMELAB_COMPOSE, HOMELAB_UNITS

@@ -1,0 +1,46 @@
+---
+# Zero-downtime online resize of dedicated DB disk (scsi1 -> /var/lib/app-data).
+# Run after increasing data_disk_gb in infra.yaml and applying OpenTofu.
+
+- name: Online resize of dedicated scsi1 data disk
+  hosts: prod_app
+  become: true
+  gather_facts: false
+
+  vars:
+    data_disk_by_id: "/dev/disk/by-id/scsi-0QEMU_QEMU_HARDDISK_drive-scsi1"
+    data_disk_fallback: "/dev/sdb"
+
+  tasks:
+    - name: Resolve dedicated data disk device
+      ansible.builtin.shell: |
+        set -euo pipefail
+        if [ -b "{{ data_disk_by_id }}" ]; then
+          readlink -f "{{ data_disk_by_id }}"
+        else
+          readlink -f "{{ data_disk_fallback }}"
+        fi
+      args:
+        executable: /bin/bash
+      register: resolved_data_disk
+      changed_when: false
+
+    - name: Grow partition 1 on scsi1 (online)
+      ansible.builtin.command: "growpart {{ resolved_data_disk.stdout }} 1"
+      register: grow_res
+      failed_when: grow_res.rc not in [0, 1]
+      changed_when: grow_res.rc == 0
+
+    - name: Resize ext4 filesystem online
+      ansible.builtin.command: "resize2fs {{ resolved_data_disk.stdout }}1"
+      register: resize_res
+      changed_when: "'Nothing to do' not in (resize_res.stdout | default(''))"
+
+    - name: Show updated /var/lib/app-data capacity
+      ansible.builtin.command: df -h /var/lib/app-data
+      register: df_out
+      changed_when: false
+
+    - name: Print capacity
+      ansible.builtin.debug:
+        var: df_out.stdout_lines

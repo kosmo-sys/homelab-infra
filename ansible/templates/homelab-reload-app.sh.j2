@@ -1,0 +1,22 @@
+#!/bin/sh
+# Managed by Ansible — Invoked by infisical-agent when app runtime secrets change.
+# Preserves the immutable APP_IMAGE digest recorded by homelab-pipelines remote-deploy.sh.
+set -eu
+
+DEPLOY_DIR="{{ app_deploy_dir }}"
+COMPOSE_FILE="$DEPLOY_DIR/compose.yaml"
+CURRENT_FILE="$DEPLOY_DIR/.deploy-state/current"
+
+# Ensure /run/app/.env.runtime is readable by {{ ops_user | default('ops') }} (0640 root:{{ ops_user | default('ops') }})
+if [ -f /run/app/.env.runtime ]; then
+    chown root:{{ ops_user | default('ops') }} /run/app/.env.runtime
+    chmod 0640 /run/app/.env.runtime
+fi
+
+# Skip reload during initial bootstrap before the first promote-prod deployment
+if [ ! -f "$COMPOSE_FILE" ] || [ ! -s "$CURRENT_FILE" ]; then
+    exit 0
+fi
+
+export APP_IMAGE="$(cat "$CURRENT_FILE")"
+exec docker compose -p "hl-{{ project_slug }}" -f "$COMPOSE_FILE" up -d --force-recreate --no-deps app

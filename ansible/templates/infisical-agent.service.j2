@@ -1,0 +1,14 @@
+[Unit]
+Description=Infisical Agent (runtime secrets in tmpfs for {{ project_slug }})
+After=network-online.target systemd-tmpfiles-setup.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+ExecStart=/usr/bin/infisical agent --config /etc/infisical/agent-config.yaml
+Restart=always
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target
