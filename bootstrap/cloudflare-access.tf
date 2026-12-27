@@ -8,7 +8,14 @@
 #
 # Secretos (inyectados en memoria por Infisical -> platform-infra):
 #   - CLOUDFLARE_API_TOKEN (leído automáticamente por el provider cloudflare)
+#   - CLOUDFLARE_ACCOUNT_ID (exportado como TF_VAR_cloudflare_account_id)
 # ==============================================================================
+
+variable "cloudflare_account_id" {
+  type        = string
+  sensitive   = true
+  description = "Cloudflare Account ID (inyectado desde Infisical via TF_VAR_cloudflare_account_id)"
+}
 
 variable "operator_email" {
   type        = string
@@ -18,10 +25,8 @@ variable "operator_email" {
 
 provider "cloudflare" {}
 
-data "cloudflare_accounts" "this" {}
-
 resource "cloudflare_zero_trust_access_policy" "allow_humano" {
-  account_id       = data.cloudflare_accounts.this.result[0].id
+  account_id       = var.cloudflare_account_id
   name             = "Allow Humano"
   decision         = "allow"
   session_duration = "24h"
