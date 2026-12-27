@@ -61,9 +61,35 @@ services:
     ports:
       - "8080:8080"
       - "50000:50000"
+    volumes:
+      - jenkins_home:/var/jenkins_home
+      - jenkins-docker-certs:/certs/client:ro
     environment:
       - JAVA_OPTS=-Xmx1536m -Djenkins.install.runSetupWizard=true
+      # Docker CLI -> sidecar jenkins-docker (DinD) por TLS mutuo.
+      - DOCKER_HOST=tcp://jenkins-docker:2376
+      - DOCKER_TLS_VERIFY=1
+      - DOCKER_CERT_PATH=/certs/client
+    depends_on:
+      - jenkins-docker
+    networks:
+      - devops
+
+  # Motor Docker aislado para builds efimeros de Jenkins (docker run --rm golang:<ver> ...).
+  # Sin puertos publicados: solo accesible desde la red interna devops por TLS (2376).
+  jenkins-docker:
+    image: docker:27.5.1-dind
+    container_name: jenkins-docker
+    privileged: true
+    restart: unless-stopped
+    environment:
+      DOCKER_TLS_CERTDIR: /certs
+      # El certificado TLS del daemon debe incluir el nombre DNS del servicio.
+      DOCKER_TLS_SAN: DNS:jenkins-docker
     volumes:
+      - jenkins-docker-certs:/certs/client
+      - jenkins-docker-data:/var/lib/docker
+      # Mismo volumen que jenkins: permite -v "${WORKSPACE}:/src" desde los pipelines.
       - jenkins_home:/var/jenkins_home
     networks:
       - devops
@@ -113,6 +139,8 @@ volumes:
   gitlab_logs:
   gitlab_data:
   jenkins_home:
+  jenkins-docker-certs:
+  jenkins-docker-data:
   loki_data:
   grafana_data:
   caddy_data:

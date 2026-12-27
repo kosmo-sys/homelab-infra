@@ -40,4 +40,18 @@ RUN set -eux; \
     rm -rf /var/lib/apt/lists/*; \
     tofu --version; infisical --version; jq --version
 
+# Docker CLI oficial estatico (solo el cliente, sin daemon), verificado con SHA-256.
+# Jenkins NO lleva Go ni gcc: los builds corren en contenedores efimeros via el sidecar jenkins-docker.
+ARG DOCKER_CLI_VERSION=27.5.1
+ARG DOCKER_CLI_SHA256=4f798b3ee1e0140eab5bf30b0edc4e84f4cdb53255a429dc3bbae9524845d640
+RUN set -eux; \
+    test "$(dpkg --print-architecture)" = "amd64"; \
+    cd /tmp; \
+    curl -fsSL -o docker-cli.tgz "https://download.docker.com/linux/static/stable/x86_64/docker-${DOCKER_CLI_VERSION}.tgz"; \
+    echo "${DOCKER_CLI_SHA256}  docker-cli.tgz" | sha256sum -c -; \
+    tar -xzf docker-cli.tgz docker/docker; \
+    install -o root -g root -m 0755 docker/docker /usr/local/bin/docker; \
+    rm -rf /tmp/docker-cli.tgz /tmp/docker; \
+    docker --version
+
 USER jenkins

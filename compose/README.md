@@ -157,3 +157,39 @@ PY
 
 - **Grafana (`https://grafana.kosmosys.work`)**: Contact point **`Telegram (notify-router)`** (tipo **Webhook**, URL `http://notify-router:8085/webhook/grafana?token=<WEBHOOK_SHARED_SECRET>`) asignado como política por defecto en **Notification policies**. Alerta de prueba recibida en móvil.
 - **Jenkins (`https://jenkins.kosmosys.work`)**: vía `vars/notifyTelegram.groovy` en `homelab/homelab-pipelines` (envía alertas en `Approve Apply`, `Apply Success` y `Failure`).
+
+---
+
+## 5. Sidecar `jenkins-docker` — contenedores de build efímeros para Jenkins (`devops-core`)
+
+**Qué corre:** `jenkins-docker` (`docker:27.5.1-dind`, `privileged: true`, `restart: unless-stopped`) en la red interna `devops`, **sin puertos publicados en el host** (verificado: ni `2375` ni `2376` escuchan en `devops-core`).
+
+**Para qué sirve:** Jenkins se mantiene liviano (sin Go ni gcc). Los pipelines lanzan contenedores efímeros, por ejemplo `docker run --rm golang:1.24.13-bookworm ...`, contra este daemon aislado. Así cada build usa la versión de Go que pide su `go.mod` sin modificar la imagen de Jenkins.
+
+**Cómo se conecta Jenkins:**
+- La imagen `devops-core-jenkins:lts-jdk21` (`Dockerfile.jenkins`) instala **solo el Docker CLI oficial estático 27.5.1** (`/usr/local/bin/docker`), verificado con SHA-256 `4f798b3ee1e0140eab5bf30b0edc4e84f4cdb53255a429dc3bbae9524845d640`. No incluye Go ni gcc (verificado: `go` y `gcc` no existen dentro de `jenkins`).
+- `jenkins` usa `DOCKER_HOST=tcp://jenkins-docker:2376`, `DOCKER_TLS_VERIFY=1` y `DOCKER_CERT_PATH=/certs/client`, con el volumen `jenkins-docker-certs:/certs/client:ro` (TLS mutuo generado por DinD).
+- `jenkins-docker` define `DOCKER_TLS_CERTDIR=/certs` y `DOCKER_TLS_SAN=DNS:jenkins-docker`. Sin ese SAN, el certificado del daemon solo vale para `docker`/`localhost` y el CLI falla con `certificate is valid for ..., docker, localhost, not jenkins-docker` (visto y corregido).
+- `jenkins-docker` monta el **mismo** volumen `jenkins_home` en `/var/jenkins_home`, así `-v "${WORKSPACE}:/src"` resuelve el workspace real dentro del daemon. `jenkins-docker-data` guarda imágenes/capas del daemon interno.
+
+### Despliegue verificado
+
+```powershell
+cd E:\homelab\homelab-infra
+scp compose\devops-core\compose.yaml compose\devops-core\Dockerfile.jenkins ops@100.83.196.69:/opt/devops-core/
+ssh ops@100.83.196.69 "cd /opt/devops-core && docker compose up -d --build jenkins-docker jenkins"
+```
+
+### Comprobaciones verificadas en vivo
+
+```bash
+docker exec jenkins docker version --format 'client={{.Client.Version}} server={{.Server.Version}}'
+# client=27.5.1 server=27.5.1   (TLS OK)
+docker exec jenkins docker run --rm golang:1.24.13-bookworm go version
+# go version go1.24.13 linux/amd64
+docker exec jenkins docker run --rm golang:1.24.13-bookworm gcc --version
+# gcc (Debian 12.2.0-14+deb12u1) 12.2.0   (necesario para go test -race)
+```
+
+- Prueba de bind-mount: un archivo creado por `jenkins` en `/var/jenkins_home/workspace/_bindtest` fue visible dentro de `golang:1.24.13-bookworm` montado con `-v "$W:/src"`; con `--user "$(id -u):$(id -g)"` los archivos nuevos quedan como `1000:1000` (usuario `jenkins`), así Jenkins puede limpiar el workspace.
+- `https://jenkins.kosmosys.work/login` respondió **HTTP 200** después de recrear `jenkins`.
