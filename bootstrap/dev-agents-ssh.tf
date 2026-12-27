@@ -17,15 +17,30 @@ variable "cloudflare_zone_id" {
   description = "Cloudflare Zone ID para kosmosys.work (inyectado desde Infisical via TF_VAR_cloudflare_zone_id)"
 }
 
-resource "cloudflare_zero_trust_tunnel_cloudflared" "dev_agents" {
+# Desvincula del estado el túnel anterior borrado manualmente en el panel (soft-deleted en Cloudflare API)
+removed {
+  from = cloudflare_zero_trust_tunnel_cloudflared.dev_agents
+  lifecycle {
+    destroy = false
+  }
+}
+
+removed {
+  from = cloudflare_zero_trust_tunnel_cloudflared_config.dev_agents
+  lifecycle {
+    destroy = false
+  }
+}
+
+resource "cloudflare_zero_trust_tunnel_cloudflared" "dev_agents_tunnel" {
   account_id = var.cloudflare_account_id
   name       = "dev-agents"
   config_src = "cloudflare"
 }
 
-resource "cloudflare_zero_trust_tunnel_cloudflared_config" "dev_agents" {
+resource "cloudflare_zero_trust_tunnel_cloudflared_config" "dev_agents_tunnel" {
   account_id = var.cloudflare_account_id
-  tunnel_id  = cloudflare_zero_trust_tunnel_cloudflared.dev_agents.id
+  tunnel_id  = cloudflare_zero_trust_tunnel_cloudflared.dev_agents_tunnel.id
 
   config = {
     ingress = [
@@ -44,7 +59,7 @@ resource "cloudflare_dns_record" "ssh_dev" {
   zone_id = var.cloudflare_zone_id
   name    = "ssh-dev.kosmosys.work"
   type    = "CNAME"
-  content = "${cloudflare_zero_trust_tunnel_cloudflared.dev_agents.id}.cfargotunnel.com"
+  content = "${cloudflare_zero_trust_tunnel_cloudflared.dev_agents_tunnel.id}.cfargotunnel.com"
   proxied = true
   ttl     = 1
 }
@@ -91,7 +106,7 @@ resource "cloudflare_zero_trust_access_application" "ssh_dev" {
 
 data "cloudflare_zero_trust_tunnel_cloudflared_token" "dev_agents" {
   account_id = var.cloudflare_account_id
-  tunnel_id  = cloudflare_zero_trust_tunnel_cloudflared.dev_agents.id
+  tunnel_id  = cloudflare_zero_trust_tunnel_cloudflared.dev_agents_tunnel.id
 }
 
 output "dev_agents_ssh_hostname" {
@@ -101,7 +116,7 @@ output "dev_agents_ssh_hostname" {
 
 output "dev_agents_tunnel_id" {
   description = "ID del Cloudflare Tunnel dev-agents"
-  value       = cloudflare_zero_trust_tunnel_cloudflared.dev_agents.id
+  value       = cloudflare_zero_trust_tunnel_cloudflared.dev_agents_tunnel.id
 }
 
 output "dev_agents_tunnel_token" {
