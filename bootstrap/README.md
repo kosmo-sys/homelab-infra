@@ -340,3 +340,33 @@ tofu apply   # 8 added, 2 changed, 0 destroyed
 - `sudo ss -tlnp | grep :22` en `dev-agents` → únicamente `127.0.0.1:22`.
 - `ssh dev-agents` desde Windows → login por email OTP (`Allow Humano`) y acceso a `ops@dev-agents` OK.
 - `ssh ops@10.11.11.82` (LAN directa) → `Connection timed out` (bloqueado por Proxmox Firewall + `sshd` en loopback).
+
+---
+
+## 13. HTTPS `:443` desde `dev-agents` hacia `devops-core` e instalación de `devtools`
+
+**Qué hace:** agrega en `bootstrap/firewall.tf` una regla inbound TCP `:443` en `devops-core` (VMID `181`) con origen `10.11.11.82/32` (`dev-agents`), resuelve los nombres `*.kosmosys.work` del Control Plane en `dev-agents` hacia `10.11.11.81`, e instala `devtools` desde el Generic Package Registry de GitLab.
+
+**Para qué sirve:** que `dev-agents` llegue solo por HTTPS (`:443`) a GitLab, Jenkins y Plane en `devops-core`, sin entrar a Tailscale, y que el binario `devtools` salga del pipeline `devtools-release` de Jenkins.
+
+### Pasos verificados en vivo
+
+1. **Regla de firewall vía Jenkins** (`homelab-infra-deploy` Build #24, commit `7c85d80`, aprobado en Telegram): `0 added, 1 changed, 0 destroyed`.
+2. **Resolución local en `dev-agents`** (cambio manual en `/etc/hosts`):
+   ```text
+   10.11.11.81 gitlab.kosmosys.work jenkins.kosmosys.work plane.kosmosys.work
+   ```
+   Ojo: `cloud-init` (`manage_etc_hosts: True`) reescribe `/etc/hosts` al reiniciar. Para que persista, conviene usar pfSense DNS Resolver (Host Overrides) o `/etc/cloud/templates/hosts.debian.tmpl`.
+3. **Instalar `devtools`** en `dev-agents` (el repo `homelab/homelab-devtools` es Private, por eso se usa `GITLAB_DEVTOOLS_READ_PACKAGE_TOKEN`):
+   ```bash
+   read -rsp "GITLAB_DEVTOOLS_READ_PACKAGE_TOKEN: " GITLAB_TOKEN && echo && \
+   curl -fsSL --header "PRIVATE-TOKEN: $GITLAB_TOKEN" \
+     "https://gitlab.kosmosys.work/api/v4/projects/homelab%2Fhomelab-devtools/packages/generic/devtools/latest/install.sh" \
+   | sudo GITLAB_TOKEN="$GITLAB_TOKEN" bash && unset GITLAB_TOKEN
+   ```
+
+### Verificación en vivo
+
+- Desde `dev-agents`, HTTPS `:443` contra `10.11.11.81`: `gitlab.kosmosys.work` (`302`), `jenkins.kosmosys.work` (`200`), `plane.kosmosys.work` (`200`), con TLS Let's Encrypt válido.
+- Desde `dev-agents`, `:2222` y `:3100` en `devops-core` → timeout (bloqueados).
+- Instalación: `Checksum OK: 0b87585eb08752ccdb6c7f23873995de4c914124174a17b1beaa9fb049cdb9d4`, `Installing /usr/local/bin/devtools (root:root 0755)...`, `Creating starter /etc/devtools/config.yaml (root:root 0644)...`.
