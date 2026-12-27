@@ -3,7 +3,7 @@
 #
 # Propósito:
 #   Crea la capa 1 de acceso SSH Zero Trust para la VM compartida dev-agents:
-#   - Cloudflare Tunnel (dev-agents-ssh) apuntando a ssh://127.0.0.1:22
+#   - Cloudflare Tunnel (dev-agents) apuntando a ssh://127.0.0.1:22
 #   - Registro DNS CNAME proxied: ssh-dev.kosmosys.work -> <tunnel_id>.cfargotunnel.com
 #   - Service Token para agentes de código (dev-agents-coding-bot)
 #   - Política Access "Allow Dev-Agents Bot" (non_identity + service_token)
@@ -19,7 +19,7 @@ variable "cloudflare_zone_id" {
 
 resource "cloudflare_zero_trust_tunnel_cloudflared" "dev_agents" {
   account_id = var.cloudflare_account_id
-  name       = "dev-agents-ssh"
+  name       = "dev-agents"
   config_src = "cloudflare"
 }
 
@@ -100,7 +100,7 @@ output "dev_agents_ssh_hostname" {
 }
 
 output "dev_agents_tunnel_id" {
-  description = "ID del Cloudflare Tunnel dev-agents-ssh"
+  description = "ID del Cloudflare Tunnel dev-agents"
   value       = cloudflare_zero_trust_tunnel_cloudflared.dev_agents.id
 }
 
