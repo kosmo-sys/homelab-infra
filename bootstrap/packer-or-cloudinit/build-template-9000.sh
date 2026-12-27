@@ -28,8 +28,12 @@ AllowAgentForwarding no
 ' \
   --write '/etc/ssh/sshd_config.d/99-localhost-only.conf.disabled:ListenAddress 127.0.0.1
 ' \
-  --timezone America/Santiago
-  --run-command 'echo America/Santiago > /etc/timezone'
+  --timezone America/Santiago \
+  --run-command 'echo America/Santiago > /etc/timezone' \
+  --write '/etc/fail2ban/jail.d/sshd-backend-systemd.local:[sshd]
+# Las VMs no tienen rsyslog: sshd registra solo en el journal.
+backend = systemd
+' \
   --truncate /etc/machine-id
 
 qm destroy "$VMID" --purge 2>/dev/null || true

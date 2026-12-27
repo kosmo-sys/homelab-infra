@@ -45,8 +45,8 @@ chmod +x build-template-9000.sh
 **Qué incluye la plantilla:**
 - **Debian 12 Cloud (`bookworm`)** + `qemu-guest-agent` + `cloud-guest-utils` (para que Proxmox lea IPs y redimensione discos en caliente).
 - **Docker Engine + Compose plugin** y **Grafana Alloy** preinstalados y habilitados.
-- **`sshd` endurecido + `fail2ban`**: sin root, sin contraseña, solo llave `ed25519`. Deja listo `99-localhost-only.conf.disabled` (`ListenAddress 127.0.0.1`) para que Ansible lo active justo después de configurar `cloudflared` en Prod y `dev-agents`.
-- **Zona horaria `America/Santiago`**: `virt-customize --timezone America/Santiago` y `/etc/timezone` con `America/Santiago`, para que toda VM clonada de la plantilla `9000` nazca en hora de Chile. La plantilla ya construida no incluye este paso hasta volver a ejecutar el script en cada nodo.
+- **`sshd` endurecido + `fail2ban`**: sin root, sin contraseña, solo llave `ed25519`. Desde la sección 24 el script además escribe `/etc/fail2ban/jail.d/sshd-backend-systemd.local` (`backend = systemd` para la jail `sshd`), porque la imagen no tiene `/var/log/auth.log` y `fail2ban` no arrancaba. Deja listo `99-localhost-only.conf.disabled` (`ListenAddress 127.0.0.1`) para que Ansible lo active justo después de configurar `cloudflared` en Prod y `dev-agents`.
+- **Zona horaria `America/Santiago`**: `virt-customize --timezone America/Santiago` y `/etc/timezone` con `America/Santiago`, para que toda VM clonada de la plantilla `9000` nazca en hora de Chile. La plantilla ya construida no incluye este paso hasta volver a ejecutar el script en cada nodo. Al revisar el script (sección 24) se vio que a la línea `--timezone America/Santiago` le faltaba el `\\` de continuación, así que `--run-command 'echo America/Santiago > /etc/timezone'` y `--truncate /etc/machine-id` no llegaban a `virt-customize`; ya está corregido en el repo.
 
 ---
 
@@ -712,12 +712,12 @@ curl -sSI https://gitlab.kosmosys.work:5050/v2/ | head -n 1
 
 **Encontrado sin documentar (no se cambió nada en vivo):**
 
-1. **Llave SSH adicional en `devops-core`.** `/home/ops/.ssh/authorized_keys` de `devops-core` tiene, además de `unk@notesys-w`, una llave ed25519 con comentario `u0_a195@localhost` (huella `SHA256:IZQo2G+/JdinI0gRWzkwayCFgLiZauIJ8xfj1ve1rNM`). El historial de `ops` muestra que se agregó a mano con `echo 'ssh-ed25519 ... u0_a195@localhost' >> .ssh/authorized_keys`. El comentario `u0_a195` es el típico de Termux en Android, pero no está confirmado de qué equipo es. No aparece en `infisical`, `dev-agents` ni `qa-staging`. `devops-core` solo acepta SSH por Tailscale (firewall de Proxmox), así que esa llave da acceso a `ops` (con `sudo` sin contraseña) desde la tailnet. **Pendiente de confirmar con Mal** si es suya; si lo es, queda como acceso válido, y si no, hay que quitarla. **Al recrear `devops-core`:** cloud-init solo inyecta `ops_id_ed25519.pub`, así que esta llave habría que volver a agregarla si se quiere conservar.
+1. **Llave SSH adicional en `devops-core`.** `/home/ops/.ssh/authorized_keys` de `devops-core` tiene, además de `unk@notesys-w`, una llave ed25519 con comentario `u0_a195@localhost` (huella `SHA256:IZQo2G+/JdinI0gRWzkwayCFgLiZauIJ8xfj1ve1rNM`). El historial de `ops` muestra que se agregó a mano con `echo 'ssh-ed25519 ... u0_a195@localhost' >> .ssh/authorized_keys`. El comentario `u0_a195` es el típico de Termux en Android, pero no está confirmado de qué equipo es. No aparece en `infisical`, `dev-agents` ni `qa-staging`. `devops-core` solo acepta SSH por Tailscale (firewall de Proxmox), así que esa llave da acceso a `ops` (con `sudo` sin contraseña) desde la tailnet. **Confirmado después:** Mal indicó que es su llave de Android. Se copió a `qa-staging` y `dev-agents` y quedó versionada (sección 24.1). **Al recrear `devops-core`:** cloud-init solo inyecta `ops_id_ed25519.pub`, así que esta llave habría que volver a agregarla si se quiere conservar.
 2. **Push mirror de `homelab/homelab-pipelines` a GitHub.** GitLab tiene un push mirror activo de `homelab/homelab-pipelines` hacia `https://github.com/kosmo-sys/homelab-pipelines.git`, con *solo ramas protegidas* activado y última sincronización correcta el 2026-12-27 12:50 -03. La sección 9 solo documenta el mirror de `homelab-infra`. `homelab-devtools` no tiene mirror. Para recrearlo: **GitLab → `homelab/homelab-pipelines` → Settings → Repository → Mirroring repositories**, push mirror a `https://github.com/kosmo-sys/homelab-pipelines.git`, usuario `kosmo-sys`, contraseña `GITHUB_MIRROR_TOKEN` (Infisical `platform-infra`/`prod`), marcando *Only mirror protected branches*.
-3. **`/etc/timezone` de `qa-staging` dice `Etc/UTC`.** `/etc/localtime` apunta a `America/Santiago` y `timedatectl` reporta `America/Santiago`, así que la hora es correcta; solo el archivo `/etc/timezone` quedó con el valor de la plantilla (fecha 2026-12-17). En `infisical`, `devops-core` y `dev-agents` ese archivo sí dice `America/Santiago`. Para alinearlo sin cambiar la zona efectiva: `echo America/Santiago | sudo tee /etc/timezone`. No se ejecutó en esta auditoría.
-4. **`fail2ban` está caído en las cuatro VMs.** `systemctl is-active fail2ban` → `failed` en `infisical`, `devops-core`, `dev-agents` y `qa-staging`. El error es `Have not found any log file for sshd jail`: la jail `sshd` de `/etc/fail2ban/jail.d/defaults-debian.conf` busca `/var/log/auth.log`, que no existe porque estas VMs registran en el journal. Viene así desde la plantilla `9000`, no es un cambio manual. La protección real de SSH sigue siendo solo llave pública, sin contraseña y sin root. Corregirlo (por ejemplo `backend = systemd` en `/etc/fail2ban/jail.local`) cambiaría el comportamiento en vivo, así que queda propuesto y no aplicado.
+3. **`/etc/timezone` de `qa-staging` dice `Etc/UTC`.** `/etc/localtime` apunta a `America/Santiago` y `timedatectl` reporta `America/Santiago`, así que la hora es correcta; solo el archivo `/etc/timezone` quedó con el valor de la plantilla (fecha 2026-12-17). En `infisical`, `devops-core` y `dev-agents` ese archivo sí dice `America/Santiago`. Para alinearlo sin cambiar la zona efectiva: `echo America/Santiago | sudo tee /etc/timezone`. No se ejecutó en esta auditoría. **Corregido después** (sección 24.3).
+4. **`fail2ban` está caído en las cuatro VMs.** `systemctl is-active fail2ban` → `failed` en `infisical`, `devops-core`, `dev-agents` y `qa-staging`. El error es `Have not found any log file for sshd jail`: la jail `sshd` de `/etc/fail2ban/jail.d/defaults-debian.conf` busca `/var/log/auth.log`, que no existe porque estas VMs registran en el journal. Viene así desde la plantilla `9000`, no es un cambio manual. La protección real de SSH sigue siendo solo llave pública, sin contraseña y sin root. Corregirlo (por ejemplo `backend = systemd` en `/etc/fail2ban/jail.local`) cambiaría el comportamiento en vivo, así que queda propuesto y no aplicado. **Corregido después** en las cuatro VMs (sección 24.2).
 5. **`ops` no está en el grupo `docker` en `dev-agents`.** `getent group docker` → `docker:x:993:` y `docker ps` como `ops` da *permission denied*; `ops` usa Docker con `sudo`. La fila de OpenCode del [README raíz](../README.md) ya lo registra ("grupo sin miembros"). No afecta a `devbot`, que no debe usar Docker.
-6. **Archivos temporales en `devops-core`.** En `/tmp`: `dev29_jwt` (`ops:ops`, `0600`, 477 bytes, 11:32; no se leyó su contenido, el nombre sugiere un token temporal), copias `ci-fast.config.xml`, `deploy-qa.config.xml` y `promote-prod.config.xml` (11:28), `dev25-*-compose*.yaml`, `gwt.jpi`, `gwt/`, `gwtjar/`, `gwt-javap.txt`, `rx/` y `NumTest.java`/`RxTest2.java`. En `/home/ops` hay un archivo vacío llamado `{{.Destination}}{{println}}{{end}}` (03:33), creado por un `docker inspect` mal citado. `/tmp` se borra al reiniciar. Los respaldos de jobs en `/var/jenkins_home/backups/jobs/` sí están documentados.
+6. **Archivos temporales en `devops-core`.** En `/tmp`: `dev29_jwt` (`ops:ops`, `0600`, 477 bytes, 11:32; no se leyó su contenido, el nombre sugiere un token temporal), copias `ci-fast.config.xml`, `deploy-qa.config.xml` y `promote-prod.config.xml` (11:28), `dev25-*-compose*.yaml`, `gwt.jpi`, `gwt/`, `gwtjar/`, `gwt-javap.txt`, `rx/` y `NumTest.java`/`RxTest2.java`. En `/home/ops` hay un archivo vacío llamado `{{.Destination}}{{println}}{{end}}` (03:33), creado por un `docker inspect` mal citado. `/tmp` se borra al reiniciar. Los respaldos de jobs en `/var/jenkins_home/backups/jobs/` sí están documentados. **Limpiado después** (sección 24.4).
 
 **No verificado:** la configuración de las VMs en Proxmox (memoria, ballooning, firewall) no se leyó directo porque no hay acceso SSH a los nodos ni token de API fuera de Infisical/Jenkins; se usó como evidencia el último `tofu plan` (Build #36, sin cambios). Los nombres de los secretos dentro de Infisical no se pueden listar sin descifrarlos; solo se revisaron proyectos, entornos e identidades.
 
@@ -732,3 +732,105 @@ curl -sSI https://gitlab.kosmosys.work:5050/v2/ | head -n 1
 **Firewall:** no cambia. El puerto 80 de `qa-staging` sigue permitido solo desde `dev-agents` (`10.11.11.82`) y Tailscale (`100.64.0.0/10`).
 
 **Verificado en vivo (27-dic-2026, ~13:04 UTC-3), antes del apply:** `caddy-smoke.qa.kosmosys.work` no resolvía en `dev-agents` ni en `notesys-w`. Con una app temporal detrás del proxy, desde `dev-agents` `curl -H "Host: caddy-smoke.qa.kosmosys.work" http://10.11.11.83/` y `curl --resolve caddy-smoke.qa.kosmosys.work:80:10.11.11.83 http://caddy-smoke.qa.kosmosys.work/` devolvieron `200`. Desde `notesys-w` (LAN `10.11.11.101`) el puerto 80 de `qa-staging` no conecta: su IP de LAN no está permitida y `qa-staging` no está en Tailscale. La app temporal y el proxy de prueba se borraron después.
+
+## 24. Mantenimiento aprobado: llaves SSH de Android, `fail2ban`, `/etc/timezone` de `qa-staging` y limpieza de `devops-core` (verificado en vivo, 2026-12-27 13:22 -03)
+
+Mal confirmó que la llave `u0_a195@localhost` es su llave de Android y aprobó corregir los puntos 1, 3, 4 y 6 de la sección 22. No se modificaron los archivos `.tf` ni los nodos Proxmox.
+
+### 24.1 Llaves SSH de Android y Windows
+
+**Llave pública de Android**, versionada en [`bootstrap/mal_android_id_ed25519.pub`](./mal_android_id_ed25519.pub):
+
+```text
+ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILJF6RAc3+JTG3xS82GnFOc2M4aJDlWpQ4Cile79Q7cC u0_a195@localhost
+```
+
+Huella: `256 SHA256:IZQo2G+/JdinI0gRWzkwayCFgLiZauIJ8xfj1ve1rNM u0_a195@localhost (ED25519)`. La llave de Windows `unk@notesys-w` (`SHA256:PTceGTLUlDw8Ko9sDY/FFXh3W+Bca6RWwBAHrflwk7E`) es la que cloud-init instala desde [`bootstrap/ops_id_ed25519.pub`](./ops_id_ed25519.pub).
+
+**Qué se hizo:** se agregó la llave de Android, de forma idempotente y sin quitar ninguna llave existente, a:
+
+- `ops@qa-staging` y `ops@dev-agents`.
+- `devbot@dev-agents`, para que `ssh dev` funcione desde el notebook y desde Android.
+
+`infisical` queda **sin** la llave de Android por ahora (decisión de Mal: todavía no agregarla).
+
+**Verificado en vivo (2026-12-27 13:22 -03)** con `ssh-keygen -lf`:
+
+| Usuario | Llaves autorizadas |
+| --- | --- |
+| `ops@devops-core` | `unk@notesys-w`, `u0_a195@localhost` (sin cambios) |
+| `ops@infisical` | `unk@notesys-w` (sin cambios) |
+| `ops@dev-agents` | `unk@notesys-w`, `grok-bot-devops-cloud-box`, `u0_a195@localhost` |
+| `devbot@dev-agents` | `unk@notesys-w`, `grok-bot-devops-cloud-box`, `u0_a195@localhost` |
+| `ops@qa-staging` | `unk@notesys-w`, `jenkins-deploy-qa`, `u0_a195@localhost` |
+
+Todos los `authorized_keys` siguen `0600` con dueño igual al usuario, y los directorios `.ssh` siguen `0700`. No se probó el login desde Android porque requiere la llave privada del teléfono.
+
+**Por qué no está en OpenTofu:** igual que en las secciones 16 y 20, los `.tf` declaran `keys = [local.ssh_public_key]` dentro de `initialization` y no tienen `lifecycle { ignore_changes = [initialization] }`. Agregar la llave ahí generaría un diff sobre las VMs existentes, así que se versiona como archivo y se agrega como paso manual.
+
+**Paso obligatorio al crear o recrear una VM** (después de las secciones 16 y 20 cuando correspondan). Copiar la llave a la VM y, dentro de la VM, agregarla a cada usuario si falta:
+
+```bash
+# desde la raíz del repo en notesys-w (ajustar el destino SSH de la VM)
+scp -o BatchMode=yes bootstrap/mal_android_id_ed25519.pub <vm>:/tmp/mal_android_id_ed25519.pub
+```
+
+```bash
+# dentro de la VM, como ops
+for U in ops; do   # en dev-agents: for U in ops devbot
+  F="$(getent passwd "$U" | cut -d: -f6)/.ssh/authorized_keys"
+  if ! sudo ssh-keygen -lf "$F" | grep -q 'SHA256:IZQo2G+/JdinI0gRWzkwayCFgLiZauIJ8xfj1ve1rNM'; then
+    [ -z "$(sudo tail -c1 "$F")" ] || echo | sudo tee -a "$F" >/dev/null
+    sudo tee -a "$F" < /tmp/mal_android_id_ed25519.pub >/dev/null
+  fi
+  sudo stat -c '%U:%G %a' "$F"; sudo ssh-keygen -lf "$F"
+done
+rm -f /tmp/mal_android_id_ed25519.pub
+```
+
+Aplicar en `devops-core`, `dev-agents` (`ops` y `devbot`) y `qa-staging`; en `infisical` solo si Mal lo pide. `qa-staging` además necesita la llave `jenkins-deploy-qa` (sección 20) y `dev-agents` la del coding bot (sección 16).
+
+**`install-scaffold-broker.sh` (`homelab-devtools`):** solo toca `/home/devbot/.ssh/authorized_keys` si se pasa `--devbot-authorized-keys FILE`, y en ese caso **reemplaza** el archivo completo por `FILE`. Sin ese flag no lo modifica. El comando documentado en el README de `homelab-devtools` copia `/home/ops/.ssh/authorized_keys` de `dev-agents`, que ahora incluye la llave de Android, así que al recrear `dev-agents` conviene agregar primero la llave de Android a `ops` y después ejecutar el instalador con ese flag. Si se usa otro `FILE`, debe incluir `unk@notesys-w`, `grok-bot-devops-cloud-box` y `u0_a195@localhost`. No se cambió `homelab-devtools` para no disparar un release automático.
+
+### 24.2 `fail2ban`
+
+**Qué se hizo:** en las cuatro VMs se creó `/etc/fail2ban/jail.d/sshd-backend-systemd.local` (`root:root`, `0644`):
+
+```ini
+[sshd]
+# Las VMs no tienen rsyslog: sshd registra solo en el journal.
+backend = systemd
+```
+
+Después `sudo fail2ban-client -t` y `sudo systemctl restart fail2ban`. Se usa el journal en vez de instalar `rsyslog` porque `python3-systemd` ya está instalado y sshd ya registra en el journal.
+
+**Verificado en vivo (2026-12-27 13:22 -03):** en `infisical`, `devops-core`, `dev-agents` y `qa-staging`, `fail2ban-client -t` → `OK: configuration test is successful`, `systemctl is-active fail2ban` → `active`, `enabled`, y `fail2ban-client status sshd` muestra la jail con `Journal matches: _SYSTEMD_UNIT=sshd.service + _COMM=sshd`, 0 fallos y 0 baneos.
+
+**Plantilla `9000`:** [`packer-or-cloudinit/build-template-9000.sh`](./packer-or-cloudinit/build-template-9000.sh) ahora escribe ese mismo drop-in con `virt-customize --write`. La plantilla `9000` ya construida en Proxmox **no** se reconstruyó, así que un clon nuevo de la plantilla actual seguirá naciendo con `fail2ban` caído.
+
+**Por qué no se usa cloud-init por GitOps:** pasar user-data propio (`initialization.user_data_file_id`) reemplaza el user-data que genera Proxmox, que hoy trae el usuario `ops` y su llave; habría que reproducirlo completo. Además cambia el bloque `initialization` de las VMs existentes, que no ignoran cambios ahí. Por eso no se agregó. **Paso manual para cada VM clonada de la plantilla actual**, hasta reconstruir la plantilla `9000`:
+
+```bash
+printf '[sshd]\nbackend = systemd\n' | sudo tee /etc/fail2ban/jail.d/sshd-backend-systemd.local >/dev/null
+sudo systemctl restart fail2ban && sudo fail2ban-client status sshd
+```
+
+### 24.3 `/etc/timezone` de `qa-staging`
+
+**Qué se hizo:** `echo America/Santiago | sudo tee /etc/timezone`.
+
+**Verificado en vivo (2026-12-27 13:22 -03):** `/etc/timezone` pasó de `Etc/UTC` a `America/Santiago` (`root:root`, `0644`); `/etc/localtime` → `/usr/share/zoneinfo/America/Santiago`; `timedatectl` → `America/Santiago`; `date` → `-03`.
+
+**Script de la plantilla:** se encontró que en `build-template-9000.sh` la línea `--timezone America/Santiago` no terminaba en `\`, así que `virt-customize` terminaba ahí y las líneas siguientes (`--run-command 'echo America/Santiago > /etc/timezone'` y `--truncate /etc/machine-id`) quedaban como comandos aparte, que fallan. Se agregaron las continuaciones, de modo que al reconstruir la plantilla sí se escriba `/etc/timezone` y se trunque `/etc/machine-id`. `bash -n` pasa. Hasta reconstruir la plantilla, revisar `/etc/timezone` en cada VM nueva.
+
+### 24.4 Limpieza de temporales en `devops-core`
+
+**Qué se borró (solo estos):** `/tmp/dev29_jwt` (sin leer su contenido), `/tmp/ci-fast.config.xml`, `/tmp/deploy-qa.config.xml`, `/tmp/promote-prod.config.xml`, `/tmp/dev25-devops-compose.bak`, `/tmp/dev25-devops-compose.yaml`, `/tmp/dev25-devops-compose2.yaml`, `/tmp/dev25-plane-compose.bak`, `/tmp/dev25-plane-compose.yaml`, `/tmp/gwt.jpi`, `/tmp/gwt/`, `/tmp/gwtjar/`, `/tmp/gwt-javap.txt`, `/tmp/rx/`, `/tmp/NumTest.java`, `/tmp/RxTest2.java` y el archivo vacío `/home/ops/{{.Destination}}{{println}}{{end}}` (0 bytes).
+
+**Verificado en vivo (2026-12-27 13:22 -03):** ninguno de esos existe. En `/tmp` quedan solo `jprops.txt` (no estaba en la lista de la sección 22, no se tocó) y los directorios privados de systemd.
+
+### Pendiente
+
+- Reconstruir la plantilla `9000` en `Prodsys` y `Gamesys` con el script corregido (zona horaria, `/etc/machine-id` y `fail2ban`).
+- Llave de Android en `infisical`: no agregada, a la espera de Mal.
+- Punto 5 de la sección 22 (`ops` fuera del grupo `docker` en `dev-agents`): sin cambios, es el comportamiento esperado.
