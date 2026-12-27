@@ -752,14 +752,14 @@ Huella: `256 SHA256:IZQo2G+/JdinI0gRWzkwayCFgLiZauIJ8xfj1ve1rNM u0_a195@localhos
 - `ops@qa-staging` y `ops@dev-agents`.
 - `devbot@dev-agents`, para que `ssh dev` funcione desde el notebook y desde Android.
 
-`infisical` queda **sin** la llave de Android por ahora (decisión de Mal: todavía no agregarla).
+Posteriormente (2026-12-27 14:00 -03, con aprobación de Mal) también se agregó `u0_a195@localhost` (`SHA256:IZQo2G+/JdinI0gRWzkwayCFgLiZauIJ8xfj1ve1rNM`) a `/home/ops/.ssh/authorized_keys` en `infisical` (verificado: `authorized_keys` `0600` `ops`, `.ssh` `0700` `ops`, ambas llaves `unk@notesys-w` y `u0_a195@localhost` presentes).
 
 **Verificado en vivo (2026-12-27 13:22 -03)** con `ssh-keygen -lf`:
 
 | Usuario | Llaves autorizadas |
 | --- | --- |
 | `ops@devops-core` | `unk@notesys-w`, `u0_a195@localhost` (sin cambios) |
-| `ops@infisical` | `unk@notesys-w` (sin cambios) |
+| `ops@infisical` | `unk@notesys-w`, `u0_a195@localhost` (agregada y verificada el 2026-12-27 14:00 -03) |
 | `ops@dev-agents` | `unk@notesys-w`, `grok-bot-devops-cloud-box`, `u0_a195@localhost` |
 | `devbot@dev-agents` | `unk@notesys-w`, `grok-bot-devops-cloud-box`, `u0_a195@localhost` |
 | `ops@qa-staging` | `unk@notesys-w`, `jenkins-deploy-qa`, `u0_a195@localhost` |
@@ -788,7 +788,7 @@ done
 rm -f /tmp/mal_android_id_ed25519.pub
 ```
 
-Aplicar en `devops-core`, `dev-agents` (`ops` y `devbot`) y `qa-staging`; en `infisical` solo si Mal lo pide. `qa-staging` además necesita la llave `jenkins-deploy-qa` (sección 20) y `dev-agents` la del coding bot (sección 16).
+Aplicar en `devops-core`, `infisical`, `dev-agents` (`ops` y `devbot`) y `qa-staging`. `qa-staging` además necesita la llave `jenkins-deploy-qa` (sección 20) y `dev-agents` la del coding bot (sección 16).
 
 **`install-scaffold-broker.sh` (`homelab-devtools`):** solo toca `/home/devbot/.ssh/authorized_keys` si se pasa `--devbot-authorized-keys FILE`, y en ese caso **reemplaza** el archivo completo por `FILE`. Sin ese flag no lo modifica. El comando documentado en el README de `homelab-devtools` copia `/home/ops/.ssh/authorized_keys` de `dev-agents`, que ahora incluye la llave de Android, así que al recrear `dev-agents` conviene agregar primero la llave de Android a `ops` y después ejecutar el instalador con ese flag. Si se usa otro `FILE`, debe incluir `unk@notesys-w`, `grok-bot-devops-cloud-box` y `u0_a195@localhost`. No se cambió `homelab-devtools` para no disparar un release automático.
 
@@ -832,7 +832,7 @@ sudo systemctl restart fail2ban && sudo fail2ban-client status sshd
 ### Pendiente
 
 - Reconstruir la plantilla `9000` en `Prodsys` y `Gamesys` con el script corregido (zona horaria, `/etc/machine-id` y `fail2ban`).
-- Llave de Android en `infisical`: no agregada, a la espera de Mal.
+- Llave de Android en `infisical`: completada y verificada en vivo el 2026-12-27 14:00 -03 (ver sección 24.1).
 - Punto 5 de la sección 22 (`ops` fuera del grupo `docker` en `dev-agents`): sin cambios, es el comportamiento esperado.
 
 ## 25. Acceso humano a `qa-staging` por Tailscale y resolvedor local de QA en `dev-agents` (parcial, 2026-12-27 13:30 -03)
