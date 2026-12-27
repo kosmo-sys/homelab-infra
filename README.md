@@ -35,12 +35,12 @@ Infraestructura como código (OpenTofu, Docker Compose, scripts de bootstrap) de
 | **`notify-router` (alertas Telegram)** ([`compose/devops-core/notify-router/`](./compose/devops-core/notify-router/)) | Micro-contenedor interno (`http://notify-router:8085`, red `devops`, sin puertos expuestos) que enruta `/webhook/jenkins`, `/webhook/grafana` y `/webhook/plane` hacia Telegram. Secretos en Infisical (`platform-notifications`, leído en memoria por Jenkins vía `infisicalProjects`). |
 | **Alertas Grafana -> Telegram** | Contact point `Telegram (notify-router)` configurado como política por defecto en Grafana (`http://notify-router:8085/webhook/grafana`) y verificado en vivo en móvil. |
 
-### Fase 2 — dev-agents y CLI devtools (En progreso)
+### Fase 2 — `dev-agents` y CLI `devtools` (En progreso)
 
-| Componente | Estado | Referencia |
+| Componente verificado | Estado | Referencia |
 | --- | --- | --- |
-| VM dev-agents (Gamesys, VMID 182, 10.11.11.82, firewall anti-cheat) | En despliegue vía Jenkins | [ootstrap/dev-agents.tf](./bootstrap/dev-agents.tf) |
-
+| VM `dev-agents` (`Gamesys`, VMID `182`, `10.11.11.82`, 4 vCPU, 8 GB RAM, 80 GB disco, Docker, `cloudflared 2026.12.2`, firewall anti-cheat bloqueando `Prodsys`/`Gamesys`/pfSense/`VLAN 50`) | Listo | [`bootstrap/dev-agents.tf`](./bootstrap/dev-agents.tf) |
+| Cloudflare Zero Trust SSH (`dev-agents-ssh` tunnel, CNAME `ssh-dev.kosmosys.work`, Service Token `dev-agents-coding-bot`, política `Allow Dev-Agents Bot`, Access App `SSH dev-agents` con `Allow Humano` + bot) | Listo | [`bootstrap/dev-agents-ssh.tf`](./bootstrap/dev-agents-ssh.tf) |
 ## Regla de secretos
 
 Nunca se suben secretos a este repo (`.gitignore` bloquea `*.tfvars`, `*.tfstate*` y `.env`). Las llaves reales viven en **Infisical** (`https://infisical.kosmosys.work`, proyecto `platform-infra`) o en archivos `.env` locales dentro de cada VM (`chmod 600`).
