@@ -370,3 +370,25 @@ tofu apply   # 8 added, 2 changed, 0 destroyed
 - Desde `dev-agents`, HTTPS `:443` contra `10.11.11.81`: `gitlab.kosmosys.work` (`302`), `jenkins.kosmosys.work` (`200`), `plane.kosmosys.work` (`200`), con TLS Let's Encrypt válido.
 - Desde `dev-agents`, `:2222` y `:3100` en `devops-core` → timeout (bloqueados).
 - Instalación: `Checksum OK: 0b87585eb08752ccdb6c7f23873995de4c914124174a17b1beaa9fb049cdb9d4`, `Installing /usr/local/bin/devtools (root:root 0755)...`, `Creating starter /etc/devtools/config.yaml (root:root 0644)...`.
+
+### Auto-update horario de `devtools` (verificado en vivo)
+
+Desde `homelab-devtools` `bf13eba` (`devtools-release` Build #6, **SUCCESS**, publicó `0.1.6` y `latest`; SHA-256 del binario `9e2dc6058c0f7cf38f1956c1f6269cd241929431e97562507330f41009fa02e4`):
+
+- `install.sh` guarda `GITLAB_TOKEN` en `/etc/devtools/update.env` (`root:root`, `0600`) e instala y habilita `devtools-update.service` + `devtools-update.timer` (`root:root`, `0644`).
+- `devtools-update.timer` ejecuta `/usr/local/bin/devtools update` como root 5 minutos después del arranque y luego cada hora (hasta 5 minutos de retraso aleatorio, `Persistent=true`).
+- `devtools update` lee el token desde `/etc/devtools/update.env` y, si el binario instalado ya coincide con `SHA256SUMS`, imprime `Already up to date (<sha256>)` sin volver a descargarlo.
+
+Reinstalación en `dev-agents` desde `latest`, reutilizando `/etc/devtools/update.env` sin mostrar el token:
+
+```bash
+sudo bash -c 'set -euo pipefail; set -a; source /etc/devtools/update.env; set +a; curl -fsSL --header "PRIVATE-TOKEN: $GITLAB_TOKEN" "https://gitlab.kosmosys.work/api/v4/projects/homelab%2Fhomelab-devtools/packages/generic/devtools/latest/install.sh" | bash'
+```
+
+Resultado en `dev-agents`:
+
+- `Checksum OK: 9e2dc6058c0f7cf38f1956c1f6269cd241929431e97562507330f41009fa02e4`, `Saved read token to /etc/devtools/update.env (root:root 0600)`, `Enabled devtools-update.timer (hourly, runs 'devtools update' as root).`
+- `systemctl is-enabled devtools-update.timer` → `enabled`; `systemctl is-active devtools-update.timer` → `active`.
+- `sudo systemctl start devtools-update.service` → `Result=success`; el journal muestra `devtools[...]: Already up to date (9e2dc6058c0f7cf38f1956c1f6269cd241929431e97562507330f41009fa02e4)` y `Finished devtools-update.service`.
+- `ls -l`: `/usr/local/bin/devtools` `-rwxr-xr-x root root`, `/etc/devtools/config.yaml` `-rw-r--r-- root root`, `/etc/devtools/update.env` `-rw------- root root`, unidades del timer `-rw-r--r-- root root`.
+- Como `ops` (sin root): `cat /etc/devtools/update.env` → `cat: /etc/devtools/update.env: Permission denied`.
