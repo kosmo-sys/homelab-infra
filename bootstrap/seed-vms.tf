@@ -19,6 +19,10 @@ terraform {
       source  = "cloudflare/cloudflare"
       version = "~> 5.13"
     }
+    infisical = {
+      source  = "infisical/infisical"
+      version = "~> 0.20"
+    }
   }
 }
 

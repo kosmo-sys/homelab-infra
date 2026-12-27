@@ -121,3 +121,36 @@ output "dev_agents_bot_client_secret" {
   value       = cloudflare_zero_trust_access_service_token.dev_agents_bot.client_secret
   sensitive   = true
 }
+
+# ==============================================================================
+# DEV-21 - Sincronizar el Service Token dev-agents-coding-bot a Infisical
+#
+# Infisical (proyecto dev-agents-access, env prod, carpeta /) es la fuente de
+# verdad para CF_ACCESS_CLIENT_ID y CF_ACCESS_CLIENT_SECRET. Desde ahi el
+# operador los copia una sola vez al almacen local de cada coding bot.
+#
+# Autenticacion del provider: sin bloque auth. Jenkins (withInfisical) deja en
+# memoria el token de corta duracion de jenkins-infra en INFISICAL_TOKEN, y el
+# provider lo usa automaticamente (Machine Identity Token Auth). jenkins-infra
+# es Admin solo en dev-agents-access. Ningun secreto nuevo.
+# ==============================================================================
+
+provider "infisical" {
+  host = "https://infisical.kosmosys.work"
+}
+
+resource "infisical_secret" "dev_agents_bot_client_id" {
+  name         = "CF_ACCESS_CLIENT_ID"
+  value        = cloudflare_zero_trust_access_service_token.dev_agents_bot.client_id
+  workspace_id = "609153be-30a0-4ff4-a19e-541fe7ce1bd9"
+  env_slug     = "prod"
+  folder_path  = "/"
+}
+
+resource "infisical_secret" "dev_agents_bot_client_secret" {
+  name         = "CF_ACCESS_CLIENT_SECRET"
+  value        = cloudflare_zero_trust_access_service_token.dev_agents_bot.client_secret
+  workspace_id = "609153be-30a0-4ff4-a19e-541fe7ce1bd9"
+  env_slug     = "prod"
+  folder_path  = "/"
+}
