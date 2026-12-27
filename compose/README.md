@@ -112,3 +112,48 @@ curl.exe -sI https://plane.kosmosys.work
 - `/api/instances/`, `/god-mode/` y `/spaces/` responden 200.
 
 **Primer uso:** abre `https://plane.kosmosys.work/god-mode/` para crear el administrador de la instancia y luego `https://plane.kosmosys.work` para crear tu cuenta y tu primer workspace.
+
+---
+
+## 4. Servicio `notify-router` — Alertas móviles vía Telegram (`devops-core`)
+
+**Qué corre:** contenedor ligero (`devops-core-notify-router`, `python:3.12-alpine`, usuario no-root `10001`) dentro de `/opt/devops-core` en la red interna `devops` (`http://notify-router:8085`, **sin puertos expuestos al host ni a internet**).
+
+**Para qué sirve:** recibe webhooks internos de **Jenkins** (`/webhook/jenkins`), **Grafana** (`/webhook/grafana`) y **Plane** (`/webhook/plane`), valida el header `X-Webhook-Token` (o query `?token=...`) contra `WEBHOOK_SHARED_SECRET`, y reenvía una notificación formateada a Telegram con enlaces directos a tus servicios Tailscale.
+
+**Secretos (fuente de verdad en Infisical):**
+- Proyecto **`platform-notifications`** (`2865228d-f2a2-4261-b6e7-cbce50edaeae`, entorno `prod`) con:
+  - `TELEGRAM_BOT_TOKEN`
+  - `TELEGRAM_CHAT_ID`
+  - `WEBHOOK_SHARED_SECRET`
+- La identidad de máquina **`jenkins-infra`** tiene rol **`Viewer`** en `platform-notifications` para que Jenkins lea `WEBHOOK_SHARED_SECRET` en memoria sin duplicar secretos en Jenkins.
+- En `devops-core`, las 3 variables viven localmente en `/opt/devops-core/.env.notify-router` (`chmod 600`, fuera de Git).
+
+### Despliegue y verificación ejecutada
+
+```powershell
+cd E:\homelab\homelab-infra
+scp -r compose\devops-core\compose.yaml compose\devops-core\notify-router ops@100.83.196.69:/opt/devops-core/
+```
+
+En `devops-core` (`ssh ops@100.83.196.69`):
+
+```bash
+cd /opt/devops-core
+docker compose up -d --build notify-router
+# Prueba directa de push a Telegram (devuelve {"ok": true, "route": "/webhook/test"}):
+docker exec -i notify-router python3 - <<'PY'
+import os, urllib.request
+req = urllib.request.Request(
+    "http://127.0.0.1:8085/webhook/test",
+    data=b'{"message":"notify-router is live on devops-core"}',
+    headers={"Content-Type": "application/json", "X-Webhook-Token": os.environ["WEBHOOK_SHARED_SECRET"]},
+)
+print(urllib.request.urlopen(req, timeout=10).read().decode())
+PY
+```
+
+### Integraciones verificadas en vivo
+
+- **Grafana (`https://grafana.kosmosys.work`)**: Contact point **`Telegram (notify-router)`** (tipo **Webhook**, URL `http://notify-router:8085/webhook/grafana?token=<WEBHOOK_SHARED_SECRET>`) asignado como política por defecto en **Notification policies**. Alerta de prueba recibida en móvil.
+- **Jenkins (`https://jenkins.kosmosys.work`)**: vía `vars/notifyTelegram.groovy` en `homelab/homelab-pipelines` (envía alertas en `Approve Apply`, `Apply Success` y `Failure`).
