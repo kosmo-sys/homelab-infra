@@ -393,6 +393,25 @@ Resultado en `dev-agents`:
 - `ls -l`: `/usr/local/bin/devtools` `-rwxr-xr-x root root`, `/etc/devtools/config.yaml` `-rw-r--r-- root root`, `/etc/devtools/update.env` `-rw------- root root`, unidades del timer `-rw-r--r-- root root`.
 - Como `ops` (sin root): `cat /etc/devtools/update.env` → `cat: /etc/devtools/update.env: Permission denied`.
 
+### Versión consistente de `devtools` (verificado en vivo)
+
+Hasta `devtools-release` Build #6, el pipeline compilaba con `-ldflags="-s -w"` sin inyectar la versión, así que `devtools -v` mostraba `devtools 0.1.0-dev (commit: none, built: unknown, ...)` aunque GitLab y Telegram anunciaban `0.1.6`.
+
+Desde `homelab-pipelines` `ef0baa6` y `homelab-devtools` `648b55f` (`devtools-release` Build #7, **SUCCESS**, publicó `0.1.7` y `latest`; SHA-256 del binario `e0552b7b636cb67195c179a63a8df2b02c759f694a46e68440ca9ff671fd4c75`):
+
+- El pipeline define la versión una sola vez (`DEVTOOLS_VERSION=0.1.<BUILD_NUMBER>`) y la usa para inyectar `internal/version.Version`, `Commit` y `BuildDate` con `-ldflags`, para nombrar el paquete en el GitLab Package Registry (`0.1.<BUILD_NUMBER>` y `latest`) y para el mensaje de Telegram.
+- Antes de publicar, el pipeline ejecuta `./dist/devtools -v` y falla si la versión embebida no coincide con `DEVTOOLS_VERSION`. Build #7 registró `Version embebida: devtools 0.1.7 (commit: 648b55f, built: 2026-12-27T05:45:21Z, go1.24.13, linux/amd64)` y `OK: version embebida coincide con 0.1.7`.
+- Si el binario instalado ya está al día, `devtools update` ahora imprime primero la versión y después el checksum: `Already up to date: <version> (sha256: <sha256>)`.
+
+Verificado en `dev-agents`:
+
+```text
+$ devtools -v
+devtools 0.1.7 (commit: 648b55f, built: 2026-12-27T05:45:21Z, go1.24.13, linux/amd64)
+$ sudo devtools update
+Already up to date: 0.1.7 (sha256: e0552b7b636cb67195c179a63a8df2b02c759f694a46e68440ca9ff671fd4c75)
+```
+
 ---
 
 ## 14. Paso obligatorio al recrear `dev-agents`: resolución interna persistente en `/etc/cloud/templates/hosts.debian.tmpl`
