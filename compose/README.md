@@ -257,3 +257,98 @@ Así `jenkins-docker` llega al puerto publicado del host, que ahora atiende `dev
 - Mientras `gitlab` arrancaba, Caddy devolvió `502` en `:5050` durante ~1 minuto (registry aún sin escuchar); después de quedar `healthy`, `401`.
 - `https://gitlab.kosmosys.work/users/sign_in` respondió `200` después del cambio.
 - `docker login` con `GITLAB_REGISTRY_USER` / `GITLAB_REGISTRY_TOKEN` **no** se probó en esta verificación.
+
+---
+
+## 7. Parche de paginas en la API de Plane y versiones fijadas (verificado en vivo, 2026-12-27 14:43 -03)
+
+**Que se cambio:** el servicio `api` de Plane ya no usa la imagen oficial `makeplane/plane-backend:v1.5.3`, sino la imagen derivada `homelab/plane-backend:v1.5.3-pages`, construida en `devops-core` desde [`plane/backend-pages/`](./plane/backend-pages/). Esa imagen es la oficial v1.5.3 mas el parche de [makeplane/plane PR #9757](https://github.com/makeplane/plane/pull/9757), que agrega CRUD de paginas de proyecto a la API publica `/api/v1/`:
+
+- `GET/POST /api/v1/workspaces/<slug>/projects/<project_id>/pages/`
+- `GET/PATCH/DELETE /api/v1/workspaces/<slug>/projects/<project_id>/pages/<pk>/`
+
+**Por que:** Plane CE v1.5.3 (la ultima version publicada de Community Edition) no tiene endpoints de paginas en `/api/v1/`, y la instancia tampoco expone `/api/v2/`. Sin el parche no se puede crear por API la pagina inicial de un proyecto nuevo. El parche no trae migraciones de base de datos y usa los mismos permisos de proyecto (`ProjectEntityPermission`) que el resto de la API.
+
+**Contenido de `plane/backend-pages/`:**
+
+| Archivo | Para que sirve |
+| --- | --- |
+| `pr-9757-pages.diff` | Diff del PR #9757 (head `31785113fe8a8e6c007f1b4f657dccdd3b9f76d7`), tal cual. |
+| `overlay/` | Los 10 archivos de `apps/api/plane/` ya parcheados (7 modificados y 3 nuevos: `api/serializers/page.py`, `api/urls/page.py`, `api/views/page.py`). Los tests del PR (`apps/api/plane/tests/*`) no se incluyen porque no existen en la imagen. |
+| `base-v1.5.3.sha256` | SHA-256 de los 7 archivos originales de v1.5.3 que el overlay reemplaza. |
+| `overlay.sha256` | SHA-256 de los 10 archivos parcheados. |
+| `Dockerfile` | `FROM makeplane/plane-backend:v1.5.3@sha256:089694ff9a074367a621fcf535d5b855b8a15d03cdac77fd3ff0c50a44030f6a`, verifica los checksums de la base, copia el overlay, verifica sus checksums y compila el codigo. |
+| `rebuild-overlay.sh` | Regenera `overlay/` y `overlay.sha256` clonando el tag `v1.5.3` (commit `940e27cb8a31c153d9a96cc17934235c0149c9c8`) y aplicando el diff sin los tests. |
+
+Solo `api` usa la imagen derivada. `worker`, `beat-worker` y `migrator` siguen con la imagen oficial `makeplane/plane-backend:v1.5.3` fijada por digest, porque el parche solo agrega rutas HTTP que atiende `api`.
+
+### Versiones fijadas
+
+Todas las imagenes de [`plane/compose.yaml`](./plane/compose.yaml) quedaron con tag + digest y ya no dependen de `APP_RELEASE` (que sigue en `/opt/plane/.env` con `v1.5.3`, pero ya no se usa). El servicio `api` ademas tiene `pull_policy: never`, porque su imagen es local y no existe en ningun registry.
+
+| Servicio | Imagen fijada |
+| --- | --- |
+| `api` | `homelab/plane-backend:v1.5.3-pages` (local, id `sha256:307097ab51b7ea93971b164c232397d0cbbcaff4fa1160a65cf7ed34da5f0b6a`) |
+| `worker`, `beat-worker`, `migrator` | `makeplane/plane-backend:v1.5.3@sha256:089694ff9a074367a621fcf535d5b855b8a15d03cdac77fd3ff0c50a44030f6a` |
+| `web` | `makeplane/plane-frontend:v1.5.3@sha256:bcc142874c9aafc9d44e21348cce55482f5fbc896bf1d09c136dea70eaa04445` |
+| `space` | `makeplane/plane-space:v1.5.3@sha256:6566e53bae230d5046bc961043eb2599d20e68fc911bb43c6f5a3082dc47c947` |
+| `admin` | `makeplane/plane-admin:v1.5.3@sha256:1fddfeb4deb2f48f0cfa1c5f94da50bb152ee4454440f0c4e69702f6c43ec9fa` |
+| `live` | `makeplane/plane-live:v1.5.3@sha256:cad30d244c8bedd366fa3f8cded6db9840f6197fb749d44f9ac5275f32417eea` |
+| `proxy` | `makeplane/plane-proxy:v1.5.3@sha256:8b363d89c35954f28974ea1c2c65de12102ffe92cda9bfa111dd28299454573a` |
+| `plane-db` | `postgres:15.7-alpine@sha256:468d34fefd6338031787c7b8e94078975b3aaf4d66c7ead25c39cd3ba46a15c6` |
+| `plane-redis` | `valkey/valkey:7.2.11-alpine@sha256:10328d00120dc14fbc87b2ed61b7677ddbb0d011e705361b4788329a0ec69a93` |
+| `plane-mq` | `rabbitmq:3.13.6-management-alpine@sha256:611107e29cce05c2acd968325d5dcbde7e2fee404970f1ead75fdb22be2821b3` |
+| `plane-minio` | `docker.io/pgsty/silo:RELEASE.2026-09-16T00-00-00Z@sha256:635197cb9f36d01bee221d34d1c7d7960f6a95c48b0b6c01d99cd13bdae51a46` |
+
+**Actualizadores revisados en `devops-core` (2026-12-27):** no hay Watchtower, Diun ni otro actualizador de contenedores; no hay crontabs de usuario ni de root, y `/etc/cron.d` solo tiene `e2scrub_all`; los unicos timers activos son los del sistema (`apt-daily`, `apt-daily-upgrade`, `dpkg-db-backup`, `fstrim`, `man-db`, `systemd-tmpfiles-clean`, `e2scrub_all`). `unattended-upgrades` esta activo, pero solo acepta origenes de Debian, no el repositorio de Docker, y no toca imagenes de contenedores. Ningun servicio de Plane tenia `pull_policy: always`. No hubo que desactivar nada; el riesgo real era `APP_RELEASE`, que por defecto valia `stable`, y eso quedo eliminado al fijar los digests.
+
+### Reconstruir la imagen
+
+Desde `notesys-w`, con el repo actualizado:
+
+```powershell
+cd E:\homelab\homelab-infra
+scp -r compose\plane\backend-pages ops@100.83.196.69:/opt/plane/
+ssh ops@100.83.196.69 "cd /opt/plane/backend-pages && docker build --pull=false -t homelab/plane-backend:v1.5.3-pages . && cd /opt/plane && docker compose up -d --no-deps api"
+```
+
+O directamente en el servidor: `cd /opt/plane && docker compose build api && docker compose up -d --no-deps api`.
+
+### Volver atras
+
+```bash
+cd /opt/plane
+cp -p compose.yaml.bak-pre-pages-20261227-144235 compose.yaml   # compose anterior al parche
+docker compose up -d --no-deps api
+```
+
+La copia previa es `/opt/plane/compose.yaml.bak-pre-pages-20261227-144235`. Tambien se puede dejar el compose nuevo y cambiar solo la imagen de `api` a `makeplane/plane-backend:v1.5.3@sha256:089694ff9a074367a621fcf535d5b855b8a15d03cdac77fd3ff0c50a44030f6a` (quitando `pull_policy: never`). No hay que tocar la base de datos: el parche no tiene migraciones.
+
+### Actualizaciones de Plane: solo manuales
+
+Las actualizaciones de Plane se deciden a mano. Antes de subir de version hay que:
+
+1. Revisar si la version nueva ya trae el CRUD de paginas en `/api/v1/`. Si lo trae, se puede volver a la imagen oficial.
+2. Si no lo trae, comprobar que `pr-9757-pages.diff` aplica limpio sobre el codigo de la version nueva (`git apply --check`, excluyendo `apps/api/plane/tests/*`), regenerar el overlay con `rebuild-overlay.sh` ajustado a esa version, actualizar los checksums de `base-*.sha256` y el digest de la base en el `Dockerfile`.
+3. Actualizar los digests de todas las imagenes de Plane en `compose.yaml`, reconstruir, recrear y repetir las comprobaciones de abajo.
+4. Si el PR fue aceptado aguas arriba o cambio, revisar las diferencias antes de aplicarlo.
+
+### Despliegue y comprobaciones verificadas en vivo
+
+- Copia previa: `/opt/plane/compose.yaml.bak-pre-pages-20261227-144235`. Se copiaron `compose.yaml` y `backend-pages/` a `/opt/plane/`, se construyo la imagen y se recreo solo `api` con `docker compose up -d --no-deps api` (arranco a las 14:42 -03). El resto de los contenedores de Plane no se recreo; siguen con la misma imagen, aunque el compose ahora la nombra con digest.
+- `plane-api-1` corre `homelab/plane-backend:v1.5.3-pages`; `worker` y `beat-worker` siguen en `makeplane/plane-backend:v1.5.3`; `migrator` sigue `Exited (0)`.
+- `python manage.py check` dentro de `plane-api-1`: `System check identified no issues (0 silenced).`.
+- Rutas registradas: `api/v1/workspaces/<str:slug>/projects/<uuid:project_id>/pages/` y `api/v1/workspaces/<str:slug>/projects/<uuid:project_id>/pages/<uuid:pk>/`.
+
+| Peticion sin autenticar (via `127.0.0.1:8088`) | Antes | Despues |
+| --- | --- | --- |
+| `/api/v1/workspaces/x/projects/<uuid>/pages/` | 404 | **401** |
+| `/api/v1/workspaces/x/projects/<uuid>/pages/<uuid>/` | 404 | **401** |
+| `/api/v1/workspaces/x/projects/` | 401 | 401 |
+| `/api/v1/workspaces/x/projects/<uuid>/states/` | - | 401 |
+| `/api/v1/workspaces/x/projects/<uuid>/work-items/` | - | 401 |
+| `/api/v1/workspaces/x/stickies/` | - | 401 |
+| `/api/instances/`, `/god-mode/`, `/`, `/spaces/` | 200 | 200 |
+| `https://plane.kosmosys.work/` | 200 | 200 |
+
+No se creo ningun proyecto ni pagina de prueba.
