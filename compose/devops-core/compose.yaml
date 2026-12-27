@@ -150,6 +150,9 @@ services:
     env_file: .env.notify-router
     environment:
       - TZ=America/Santiago
+    volumes:
+      # PLANE_API_KEY entregada por Jenkins (POST /internal/plane-key); archivo 0600, persiste reinicios.
+      - notify_router_state:/var/lib/notify-router
     networks:
       - devops
 
@@ -164,6 +167,7 @@ volumes:
   grafana_data:
   caddy_data:
   caddy_config:
+  notify_router_state:
 
 networks:
   devops:

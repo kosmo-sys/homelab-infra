@@ -352,3 +352,41 @@ Las actualizaciones de Plane se deciden a mano. Antes de subir de version hay qu
 | `https://plane.kosmosys.work/` | 200 | 200 |
 
 No se creo ningun proyecto ni pagina de prueba.
+
+
+## 8. Proxy de solo lectura de Plane para dev-agents y entrega de `PLANE_API_KEY` (2026-12-27)
+
+**Qué es:** `devbot` en `dev-agents` consulta tickets de Plane sin tener `PLANE_API_KEY` (esa key es de la cuenta administradora). Caddy expone `https://plane.kosmosys.work/_ro/*` y lo reenvía a `notify-router`, que hace el `GET` a Plane por la red interna (`http://plane-proxy:80`) agregando la key.
+
+**Reglas en `devops-core/Caddyfile` (sitio `plane.kosmosys.work`):**
+- `/_ro/*` desde `remote_ip 10.11.11.82` (`dev-agents`) → `notify-router:8085`.
+- `/_ro/*` desde cualquier otra IP → `403 Forbidden`.
+- El resto → `plane-proxy:80` como antes.
+- Caddy no enruta `/internal/*` a `notify-router`: esa ruta cae en `plane-proxy`.
+
+**Rutas de `notify-router` (solo `GET`):**
+- `GET /_ro/health`: comprueba que la key funciona; responde `{"ok": true, "workspace": "homelab"}`.
+- `GET /_ro/workspaces/<ws>/issues/<IDENT>-<seq>/`: devuelve solo `id`, `project`, `sequence_id` y `name`.
+- `GET /_ro/workspaces/<ws>/projects/<project_uuid>/issues/<issue_uuid>/comments/`: devuelve los comentarios.
+- `<ws>` debe ser `homelab`; otro workspace responde `403`. `POST`, `PUT`, `PATCH`, `DELETE` y `HEAD` bajo `/_ro/` responden `405`.
+
+**Revisión de seguridad aplicada al código que estaba en vivo:**
+- Las rutas se validan con expresiones regulares ancladas; los UUID deben tener el formato 8-4-4-4-12. No se aceptan `/`, `.`, `%` ni `?` dentro de los segmentos, así que no hay path traversal hacia otras rutas de la API de Plane.
+- `notify-router` ya no sigue redirecciones de Plane: `urllib` reenviaría `X-Api-Key` al destino de la redirección. Una redirección responde `502`.
+- Los errores de Plane que no son `200` se devuelven como `{"error": "plane HTTP <código>"}`, sin reenviar el cuerpo de Plane ni el texto de la excepción.
+- La key nunca aparece en respuestas ni en logs.
+
+**Entrega automática de `PLANE_API_KEY`:**
+- `PLANE_API_KEY` vive en Infisical `platform-infra`/`prod`. `/opt/devops-core/.env.notify-router` solo tiene `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` y `WEBHOOK_SHARED_SECRET`, copiados a mano desde `platform-notifications`; `init-and-up.sh` no lo genera ni lo lee desde Infisical.
+- Para no copiar la key a mano, Jenkins la entrega en cada ejecución aprobada de `infra-scaffold` (etapa `Deliver Plane read-only key to notify-router`, en `homelab-pipelines`): lee `PLANE_API_KEY` con `withInfisical` (`platform-infra`/`prod`) y la envía con `POST http://notify-router:8085/internal/plane-key` por la red interna `devops`, autenticado con `WEBHOOK_SHARED_SECRET` (`platform-notifications`/`prod`) en el header `X-Webhook-Token`. El header va en un archivo de configuración de curl `0600`, no en la línea de comandos.
+- `notify-router` guarda la key en `/var/lib/notify-router/plane_api_key` (`0600`, usuario `notify`) dentro del volumen `notify_router_state`, y la carga al arrancar. Así sobrevive a reinicios y recreaciones del contenedor.
+- Si la entrega falla, `infra-scaffold` solo avisa y sigue; el proxy responde `503` hasta una entrega exitosa.
+- Hasta la primera ejecución aprobada de `infra-scaffold` después de desplegar este cambio, `/_ro/health` responde `503` (`PLANE_API_KEY not configured on devops-core`). No hay paso manual.
+
+**Despliegue:**
+```powershell
+cd E:\homelab\homelab-infra
+scp compose\devops-core\compose.yaml compose\devops-core\Caddyfile ops@100.83.196.69:/opt/devops-core/
+scp -r compose\devops-core\notify-router ops@100.83.196.69:/opt/devops-core/
+ssh ops@100.83.196.69 "cd /opt/devops-core && docker compose up -d --build notify-router && docker exec devops-caddy caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile"
+```

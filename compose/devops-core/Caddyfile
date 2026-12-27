@@ -23,7 +23,19 @@ plane.kosmosys.work {
   tls {
     dns cloudflare {env.CLOUDFLARE_API_TOKEN}
   }
-  reverse_proxy plane-proxy:80
+  @plane_ro {
+    path /_ro/*
+    remote_ip 10.11.11.82
+  }
+  handle @plane_ro {
+    reverse_proxy notify-router:8085
+  }
+  handle /_ro/* {
+    respond "Forbidden" 403
+  }
+  handle {
+    reverse_proxy plane-proxy:80
+  }
 }
 
 # Container Registry de GitLab: TLS real (Let's Encrypt via DNS-01) delante de gitlab:5050 (HTTP interno).
