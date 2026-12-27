@@ -667,3 +667,30 @@ Huella: `256 SHA256:ZCxmwjVUameY6d7iphJIh5z/4dnoCbpIbwFDj9Kv4cU jenkins-deploy-q
   ```
 
 - Los archivos temporales de la llave en `notesys-w` (`C:\Users\Unk\.ssh\jenkins_deploy_qa_tmp*`) se borraron; la llave pública quedó versionada solo en `bootstrap/jenkins_deploy_qa_id_ed25519.pub`.
+
+## 21. TLS del Container Registry (`gitlab.kosmosys.work:5050`) y resolución LAN en `qa-staging` (verificado en vivo, 2026-12-27 04:36 -03)
+
+**Credenciales del registry:** el Group Access Token `jenkins-registry` del grupo `homelab` (rol `Developer`, scopes `read_registry` + `write_registry`) lo creó el operador y lo guardó en Infisical `platform-infra` (`5ff0ccde-6f0b-43c0-9eb5-58083a2e703f`), entorno `prod`, como `GITLAB_REGISTRY_USER` y `GITLAB_REGISTRY_TOKEN`. Jenkins los lee con la identidad `jenkins-infra` desde `deploy-qa` y `promote-prod`.
+
+**TLS en Caddy:** el puerto `5050` del host pasó de `gitlab` a `devops-caddy`, que termina TLS con Let's Encrypt (DNS-01 Cloudflare) y reenvía a `gitlab:5050`. `jenkins-docker` recibió `extra_hosts: "gitlab.kosmosys.work:10.11.11.81"` para no resolver el nombre al contenedor `gitlab` (HTTP plano). Detalle en [`compose/README.md`](../compose/README.md), sección 6.
+
+**Resolución LAN en `qa-staging` (paso obligatorio al recrear la VM):** `qa-staging` no tiene Tailscale y resolvía `gitlab.kosmosys.work` a `100.83.196.69` (IP Tailscale de `devops-core`), por lo que `:5050` daba timeout. Se agregó `10.11.11.81 gitlab.kosmosys.work` igual que en `dev-agents` (sección 14). Entrar con `ssh -J ops@100.83.196.69 ops@10.11.11.83` y ejecutar:
+
+```bash
+LINE='10.11.11.81 gitlab.kosmosys.work'
+grep -qxF "$LINE" /etc/cloud/templates/hosts.debian.tmpl || echo "$LINE" | sudo tee -a /etc/cloud/templates/hosts.debian.tmpl
+sudo cloud-init single --name update_etc_hosts --frequency always
+grep -qxF "$LINE" /etc/hosts || echo "$LINE" | sudo tee -a /etc/hosts
+getent hosts gitlab.kosmosys.work
+curl -sSI https://gitlab.kosmosys.work:5050/v2/ | head -n 1
+```
+
+**Si se recrea la VM `qa-staging` (VMID `183`), este paso debe repetirse**, junto con la sección 20.
+
+### Verificación en vivo (2026-12-27 04:36 -03)
+
+- Antes: `getent hosts gitlab.kosmosys.work` en `qa-staging` → `100.83.196.69`, y `curl` a `:5050` → timeout.
+- Después: la línea aparece una sola vez en `/etc/cloud/templates/hosts.debian.tmpl` y en `/etc/hosts`; `getent hosts gitlab.kosmosys.work` → `10.11.11.81`.
+- `curl -sSI https://gitlab.kosmosys.work:5050/v2/` → `HTTP/2 401`, `ssl_verify_result=0`, certificado Let's Encrypt `CN = gitlab.kosmosys.work`. `https://gitlab.kosmosys.work/users/sign_in` → `200`.
+- Mismo `401` con TLS válido desde `devops-core`, `jenkins` y `jenkins-docker`.
+- `docker login gitlab.kosmosys.work:5050` desde `jenkins` y `qa-staging` **no** se verificó en vivo todavía.

@@ -25,3 +25,11 @@ plane.kosmosys.work {
   }
   reverse_proxy plane-proxy:80
 }
+
+# Container Registry de GitLab: TLS real (Let's Encrypt via DNS-01) delante de gitlab:5050 (HTTP interno).
+gitlab.kosmosys.work:5050 {
+  tls {
+    dns cloudflare {env.CLOUDFLARE_API_TOKEN}
+  }
+  reverse_proxy gitlab:5050
+}

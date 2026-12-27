@@ -217,3 +217,43 @@ El proceso de Jenkins arranca con `-Duser.timezone=America/Santiago` (visto en l
 `jenkins` sí se recreó: `homelab-infra-deploy` Build #31 (`qa-staging`) ya había terminado en `SUCCESS` (`Approved by Kamal Fontirroig`, `2026-12-27 06:07 UTC` = `03:07 -03`) y no había ningún build sin resultado.
 
 Después del cambio, desde `notesys-w`: `plane` HTTP 200, `gitlab` 302, `grafana` 302, `infisical` 200, `jenkins` 403 en `/` sin sesión (igual que antes).
+
+## 6. TLS del Container Registry de GitLab en `devops-caddy` (`gitlab.kosmosys.work:5050`, verificado en vivo, 2026-12-27 04:36 -03)
+
+**Qué cambió:** el puerto `5050:5050` del host pasó del servicio `gitlab` al servicio `caddy` (contenedor `devops-caddy`) en [`devops-core/compose.yaml`](./devops-core/compose.yaml). [`devops-core/Caddyfile`](./devops-core/Caddyfile) tiene un bloque nuevo:
+
+```caddyfile
+gitlab.kosmosys.work:5050 {
+  tls {
+    dns cloudflare {env.CLOUDFLARE_API_TOKEN}
+  }
+  reverse_proxy gitlab:5050
+}
+```
+
+**Por qué así:** antes `gitlab` publicaba `5050` en HTTP plano y Docker exige HTTPS para `docker login`/`push`/`pull`. Terminar TLS en Caddy con el certificado real de Let's Encrypt (DNS-01 de Cloudflare, igual que `:443`) evita configurar `insecure-registries` en cada VM de QA o Prod y no cambia el nombre `gitlab.kosmosys.work:5050` que usan `deploy-qa` y `promote-prod`.
+
+**Resolución desde `jenkins-docker`:** `gitlab` tiene `hostname: gitlab.kosmosys.work`, así que el DNS interno de la red `devops` resolvía ese nombre a la IP del contenedor `gitlab` (`172.18.0.2`), donde `:5050` sigue siendo HTTP plano. Se agregó a `jenkins-docker`:
+
+```yaml
+    extra_hosts:
+      - "gitlab.kosmosys.work:10.11.11.81"
+```
+
+Así `jenkins-docker` llega al puerto publicado del host, que ahora atiende `devops-caddy` con TLS. No se tocó el `hostname` de `gitlab`. `jenkins` ya tenía `extra_hosts` con `gitlab.kosmosys.work:100.83.196.69` (IP del host), así que también llega a Caddy.
+
+**Despliegue:** se recrearon solo `caddy`, `gitlab` y `jenkins-docker` con `docker compose up -d caddy gitlab jenkins-docker`. Copias previas en `/opt/devops-core/compose.yaml.bak-pre-registry-tls-*` y `/opt/devops-core/Caddyfile.bak-pre-registry-tls-*`.
+
+### Comprobaciones verificadas en vivo
+
+| Origen | `gitlab.kosmosys.work` resuelve a | `https://gitlab.kosmosys.work:5050/v2/` |
+| --- | --- | --- |
+| `devops-core` (host) | `100.83.196.69` | `HTTP/2 401`, `ssl_verify_result=0` |
+| `jenkins` | `100.83.196.69` | `HTTP/2 401`, `ssl_verify_result=0` |
+| `jenkins-docker` | `10.11.11.81` | `HTTP/1.1 401 Unauthorized` (TLS válido) |
+| `qa-staging` | `10.11.11.81` | `HTTP/2 401`, `ssl_verify_result=0` |
+
+- Certificado en `:5050`: `subject=CN = gitlab.kosmosys.work`, `issuer=C = US, O = Let's Encrypt, CN = YE2`, válido hasta `Mar 26 2027`.
+- Mientras `gitlab` arrancaba, Caddy devolvió `502` en `:5050` durante ~1 minuto (registry aún sin escuchar); después de quedar `healthy`, `401`.
+- `https://gitlab.kosmosys.work/users/sign_in` respondió `200` después del cambio.
+- `docker login` con `GITLAB_REGISTRY_USER` / `GITLAB_REGISTRY_TOKEN` **no** se probó en esta verificación.
