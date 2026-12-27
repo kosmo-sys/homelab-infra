@@ -903,6 +903,65 @@ sudo bash bootstrap/dev-agents-qa-resolver.sh
 
 ### Pendiente
 
-- Auth key de Tailscale válida para unir `qa-staging`.
+- Auth key de Tailscale válida para unir `qa-staging`. Resuelto en la sección 26: Mal la autorizó desde el panel.
 - Cambiar `qa-dns.tf` a la IP Tailscale de `qa-staging` y aprobar el plan en Jenkins.
 - Verificar desde `notesys-w` SSH y el puerto 80 hacia la IP Tailscale de `qa-staging`.
+
+## 26. `qa-staging` unida a Tailscale y DNS de QA apuntando a su IP Tailscale (verificado en vivo, 2026-12-27 13:40 -03)
+
+Continúa la sección 25. Mal autorizó `qa-staging` en Tailscale desde el panel (la auth key anterior había sido rechazada).
+
+### 26.1 Estado de Tailscale en `qa-staging`
+
+| Comprobación | Resultado |
+| --- | --- |
+| `tailscale status` / `tailscale ip -4` | `qa-staging` = `100.91.79.110`, en línea |
+| Preferencias | `RunSSH: false` (Tailscale SSH desactivado), `CorpDNS: false` (`--accept-dns=false`), `WantRunning: true`, `LoggedOut: false` |
+| `/etc/resolv.conf` | symlink a `/run/systemd/resolve/resolv.conf`; nameservers `1.1.1.1` y `9.9.9.9` |
+| Resolución en `qa-staging` | `github.com`, `deb.debian.org`, `registry-1.docker.io` resuelven; `gitlab.kosmosys.work` → `10.11.11.81` (por `/etc/hosts`) |
+| `tailscale ping` desde `notesys-w` | respuesta directa vía `10.11.11.83:41641` (2 ms) |
+| Key expiry | **activo**: vence el 2027-06-25 13:38 -03. Falta deshabilitarlo en el panel de Tailscale |
+
+### 26.2 Acceso desde `notesys-w` por Tailscale
+
+- `ssh ops@100.91.79.110` en modo `BatchMode=yes` falló con `Host key verification failed`: `known_hosts` de `notesys-w` tiene las llaves de `qa-staging` solo bajo `10.11.11.83`. Después se copiaron en `known_hosts` de `notesys-w` las tres llaves de host ya conocidas de `qa-staging` (`10.11.11.83`, líneas sin hash) bajo `100.91.79.110`, porque son las mismas llaves del mismo servidor.
+- Con `ssh -o HostKeyAlias=10.11.11.83 -o StrictHostKeyChecking=yes ops@100.91.79.110` → `qa-staging`, usuario `ops`, código `0`. Así se comprueba que la llave de host es la misma ya conocida de `qa-staging`. Luego `ssh -o BatchMode=yes -o StrictHostKeyChecking=yes ops@100.91.79.110` → `qa-staging`, usuario `ops`, código `0`.
+- Puertos `80` y `443` de `100.91.79.110`: **conexión rechazada** (no timeout). El firewall deja pasar el tráfico desde Tailscale; no hay nada escuchando porque `qa-caddy` se crea recién en el primer `deploy-qa`. No hizo falta un listener temporal.
+
+### 26.3 DNS
+
+[`qa-dns.tf`](./qa-dns.tf) cambia `*.qa.kosmosys.work` de `A 10.11.11.83` a `A 100.91.79.110`, sigue sin proxy (`proxied = false`) y con TTL 300. Se aplica con `homelab-infra-deploy` después de la aprobación de Mal. El firewall de `qa-staging` no cambia.
+
+`dev-agents` mantiene su `dnsmasq` local (sección 25.2), que responde `*.qa.kosmosys.work` → `10.11.11.83`. Comprobado de nuevo: `prueba.qa.kosmosys.work` → `10.11.11.83`, `gitlab.kosmosys.work` → `10.11.11.81`, `github.com` resuelve, `dnsmasq` `active`.
+
+### Pasos manuales al crear o recrear `qa-staging`
+
+1. Instalar Tailscale: `curl -fsSL https://tailscale.com/install.sh | sudo sh`.
+2. Unirla sin Tailscale SSH y sin DNS de Tailscale, con una auth key válida en un archivo `root` `0600` (o con `sudo tailscale up --ssh=false --accept-dns=false --hostname=qa-staging` y autorizando el enlace de login en el panel):
+
+```bash
+sudo tailscale up --auth-key=file:/root/ts-authkey --ssh=false --accept-dns=false --hostname=qa-staging
+sudo shred -u /root/ts-authkey
+```
+
+3. Comprobar:
+
+```bash
+sudo tailscale ip -4
+sudo tailscale debug prefs | grep -E '"(CorpDNS|RunSSH)"'   # ambos false
+ls -la /etc/resolv.conf          # symlink a /run/systemd/resolve/resolv.conf
+grep '^nameserver' /etc/resolv.conf   # solo 1.1.1.1 y 9.9.9.9
+getent hosts github.com gitlab.kosmosys.work
+```
+
+4. Deshabilitar **Key expiry** del nodo `qa-staging` en el panel de Tailscale.
+5. Si la IP Tailscale cambió, actualizar `content` en [`qa-dns.tf`](./qa-dns.tf) y aplicar con `homelab-infra-deploy` tras aprobación.
+6. Siguen siendo obligatorios los pasos anteriores de `qa-staging`: llave `jenkins-deploy-qa` (sección 20), mapeo LAN de `gitlab.kosmosys.work` (sección 21), llaves de Android (sección 24.1) y `fail2ban` (sección 24.2).
+
+Al recrear `dev-agents`, volver a ejecutar `sudo bash bootstrap/dev-agents-qa-resolver.sh` (sección 25.2).
+
+### Pendiente
+
+- Aprobación de Mal del plan de `homelab-infra-deploy` que cambia el registro DNS.
+- Deshabilitar **Key expiry** de `qa-staging` en el panel de Tailscale.
+- Después del apply: comprobar que `*.qa.kosmosys.work` resuelve a `100.91.79.110` desde `notesys-w` y sigue en `10.11.11.83` en `dev-agents`.
