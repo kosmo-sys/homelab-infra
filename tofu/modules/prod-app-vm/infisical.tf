@@ -1,23 +1,30 @@
+# Nombres de bovedas derivados de <nombre> = var.project_slug (SCAFFOLD-SPEC.md, seccion 3).
+# Misma convencion que homelab-pipelines/scripts/app_names.py.
+locals {
+  vault_app    = "app-${var.project_slug}"
+  vault_deploy = "app-${var.project_slug}-deploy"
+}
+
 # Per-project Infisical Vaults, least-privilege Machine Identity, and strict secret separation:
-#   1. <project_slug> (prod:/):
+#   1. app-<project_slug> (qa y prod):
 #        ONLY app runtime secrets (e.g. POSTGRES_PASSWORD). Rendered by infisical-agent into /run/app/.env.runtime.
 #   2. <project_slug> (prod:/infra):
 #        VM infrastructure secrets (TUNNEL_TOKEN, optional LOKI_PUSH_TOKEN). Rendered ONLY into
 #        /run/cloudflared/token.env and /run/alloy/loki.token (never leaked into /run/app/.env.runtime).
-#   3. <project_slug>-deploy (prod:/):
+#   3. app-<project_slug>-deploy (prod:/):
 #        Deploy credentials (DEPLOY_SSH_KEY, CF_ACCESS_CLIENT_ID, CF_ACCESS_CLIENT_SECRET).
 #        Readable ONLY by jenkins-infra (viewer), NEVER accessible to the Prod VM's own identity.
 #        prod-provisioner needs no membership in platform-infra.
 
 resource "infisical_project" "app" {
-  name        = var.project_slug
-  slug        = var.project_slug
+  name        = local.vault_app
+  slug        = local.vault_app
   description = "Isolated runtime secret vault for ${var.project_slug} (dev/qa/prod, managed by OpenTofu)"
 }
 
 resource "infisical_project" "deploy" {
-  name        = "${var.project_slug}-deploy"
-  slug        = "${var.project_slug}-deploy"
+  name        = local.vault_deploy
+  slug        = local.vault_deploy
   description = "Isolated deploy credentials vault for ${var.project_slug} (SSH key + CF Access token, managed by OpenTofu)"
 }
 
