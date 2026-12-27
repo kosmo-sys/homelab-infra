@@ -20,7 +20,7 @@ Infraestructura como código (OpenTofu, Docker Compose, scripts de bootstrap) de
 | 5. Tailscale con *Key expiry* deshabilitado en los 4 servidores | Listo | [`bootstrap/README.md`](./bootstrap/README.md) |
 | 6. Vault **Infisical** + Control Plane **`devops-core`** (GitLab, Jenkins, Plane, Grafana+Loki) con HTTPS real (`*.kosmosys.work`) | Listo | [`compose/README.md`](./compose/README.md) |
 | 7. Proxmox Firewall solo-Tailscale en `infisical` y `devops-core` (LAN bloqueada, reglas puntuales para VLAN 50) | Listo | [`bootstrap/firewall.tf`](./bootstrap/firewall.tf) |
-| 8. Cloudflare Zero Trust: política reutilizable `Allow Humano` por OpenTofu | En despliegue | [`bootstrap/cloudflare-access.tf`](./bootstrap/cloudflare-access.tf) |
+| 8. Cloudflare Zero Trust: política reutilizable `Allow Humano` por OpenTofu (`c47a0e53-c7e7-4a79-8d1c-8bdaae581eef`) | Listo | [`bootstrap/cloudflare-access.tf`](./bootstrap/cloudflare-access.tf) |
 
 ### Fase 1 — GitOps Automático (GitLab + Jenkins + Infisical)
 
@@ -31,6 +31,7 @@ Infraestructura como código (OpenTofu, Docker Compose, scripts de bootstrap) de
 | **Imagen Jenkins personalizada** ([`compose/devops-core/Dockerfile.jenkins`](./compose/devops-core/Dockerfile.jenkins)) | Imagen `devops-core-jenkins:lts-jdk21` con OpenTofu `v1.13.13`, Infisical CLI `0.46.4` y `jq 1.7` + `extra_hosts` hacia `gitlab.kosmosys.work` (`100.83.196.69`). |
 | **Pipelines centralizados (`homelab/homelab-pipelines`)** | Registrado en Jenkins como *Global Trusted Pipeline Library* (`gitlab-homelab-read`). Este repo (`homelab-infra`) no tiene `Jenkinsfile` (anti-cheat y cero duplicación). |
 | **Job `homelab-infra-deploy` + Webhook automático** | Plugins **Generic Webhook Trigger** y **Lockable Resources** instalados. GitLab permite únicamente `jenkins.kosmosys.work, 100.83.196.69` en *Outbound requests* y dispara `tofu plan` automático en cada push a `master` con gate humano antes de `tofu apply`. |
+| **Prod DMZ `VLAN 50` (`10.50.0.0/24`) en pfSense** | Red aislada en `igc1.50` (`10.50.0.1/24`) para futuras VMs de Producción. Permite solo Internet + 3 puertos internos (`10.11.11.80:8080` Infisical, `10.11.11.81:3100` Loki, `10.11.11.81:5050` GitLab Registry) y bloquea `10.0.0.0/8`. Verificado desde `Prodsys` (`0% loss`, `0.18 ms`). |
 
 ## Regla de secretos
 
