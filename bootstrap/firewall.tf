@@ -108,6 +108,15 @@ resource "proxmox_virtual_environment_firewall_rules" "infisical" {
     source  = "10.50.0.0/24"
     comment = "Prod DMZ (VLAN 50) -> Infisical Agent"
   }
+
+  rule {
+    type    = "in"
+    action  = "ACCEPT"
+    proto   = "tcp"
+    dport   = "8080"
+    source  = "10.11.11.83/32"
+    comment = "qa-staging -> Infisical"
+  }
 }
 
 # --- 3. Firewall de VM: devops-core (VMID 181 en Gamesys) ---------------------
@@ -165,5 +174,32 @@ resource "proxmox_virtual_environment_firewall_rules" "devops_core" {
     dport   = "443"
     source  = "10.11.11.82/32"
     comment = "HTTPS (Caddy: GitLab/Jenkins/Plane) desde dev-agents"
+  }
+
+  rule {
+    type    = "in"
+    action  = "ACCEPT"
+    proto   = "tcp"
+    dport   = "443"
+    source  = "10.11.11.83/32"
+    comment = "HTTPS (Caddy: GitLab/Jenkins) desde qa-staging"
+  }
+
+  rule {
+    type    = "in"
+    action  = "ACCEPT"
+    proto   = "tcp"
+    dport   = "5050"
+    source  = "10.11.11.83/32"
+    comment = "GitLab Container Registry desde qa-staging"
+  }
+
+  rule {
+    type    = "in"
+    action  = "ACCEPT"
+    proto   = "tcp"
+    dport   = "3100"
+    source  = "10.11.11.83/32"
+    comment = "Loki logs desde qa-staging"
   }
 }
