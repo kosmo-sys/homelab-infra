@@ -292,3 +292,51 @@ tofu apply   # 8 added, 2 changed, 0 destroyed
 - **Tailscale SSH**: `ssh ops@100.108.131.71 hostname` (`infisical`) y `ssh ops@100.83.196.69 hostname` (`devops-core`) → OK.
 - **Tailscale HTTPS**: `infisical.kosmosys.work` (`200`), `gitlab.kosmosys.work` (`302`), `plane.kosmosys.work` (`200`) → OK.
 - **LAN SSH**: `ssh ops@10.11.11.80` y `ssh ops@10.11.11.81` → `Connection timed out` (bloqueado).
+
+---
+
+## 12. VM `dev-agents` y SSH Zero Trust de 2 capas (`ssh-dev.kosmosys.work`)
+
+**Qué hace:** aprovisiona la VM compartida `dev-agents` (`Gamesys`, VMID `182`, `10.11.11.82`, 4 vCPU, 8 GB RAM, 80 GB disco) fuera de Tailscale, expone su SSH únicamente vía **Cloudflare Tunnel (`dev-agents`) + Cloudflare Access (`ssh-dev.kosmosys.work`)**, y cierra todo acceso SSH directo por LAN/Tailscale.
+
+**Para qué sirve:** aislar el workspace donde trabajan agentes de código (ejecutan `npm install`, builds y tests arbitrarios) del plano administrativo (`Prodsys`, `Gamesys`, pfSense UI, `infisical`, `devops-core`) y de Prod DMZ (`VLAN 50`). Permite desconectar bots de Tailscale sin perder acceso controlado a `dev-agents`.
+
+### Pasos verificados en vivo
+
+1. **Recursos OpenTofu vía Jenkins (`homelab-infra-deploy`)**:
+   - `bootstrap/dev-agents.tf`: VM `182` (`10.11.11.82`) + Proxmox Firewall con drops salientes anti-cheat hacia `10.11.11.19` (`Prodsys`), `10.11.11.3` (`Gamesys`), `10.11.11.1:22,80,443` (pfSense) y `10.50.0.0/24` (`VLAN 50`).
+   - `bootstrap/dev-agents-ssh.tf`: Cloudflare Tunnel `dev-agents` (`ssh-dev.kosmosys.work` → `ssh://127.0.0.1:22`), CNAME proxied `ssh-dev.kosmosys.work`, Service Token `dev-agents-coding-bot`, política `Allow Dev-Agents Bot` (`non_identity`) y Access App `SSH dev-agents` (`Allow Humano` OTP + `Allow Dev-Agents Bot`).
+   - Permiso requerido en `homelab-tofu-token` (Cloudflare): **Account → Access: Service Tokens → Edit**.
+2. **Instalar `cloudflared` en `dev-agents` y registrar el túnel**:
+   ```bash
+   sudo mkdir -p --mode=0755 /usr/share/keyrings
+   curl -fsSL https://pkg.cloudflare.com/cloudflare-public-v2.gpg | sudo tee /usr/share/keyrings/cloudflare-public-v2.gpg >/dev/null
+   echo 'deb [signed-by=/usr/share/keyrings/cloudflare-public-v2.gpg] https://pkg.cloudflare.com/cloudflared any main' | sudo tee /etc/apt/sources.list.d/cloudflared.list >/dev/null
+   sudo apt-get update -qq && sudo apt-get install -y -qq cloudflared
+   sudo cloudflared service install <TUNNEL_TOKEN_DE_dev-agents>
+   ```
+3. **Configurar cliente SSH en Windows (`C:\Users\Unk\.ssh\config`)**:
+   ```sshconfig
+   Host dev-agents
+       HostName ssh-dev.kosmosys.work
+       User ops
+       ProxyCommand "C:\Program Files (x86)\cloudflared\cloudflared.exe" access ssh --hostname %h
+   ```
+4. **Endurecer `sshd` a solo loopback (`127.0.0.1:22`) y eliminar reglas inbound `:22`**:
+   ```bash
+   sudo tee /etc/ssh/sshd_config.d/99-zero-trust-only.conf >/dev/null << 'EOF'
+   ListenAddress 127.0.0.1
+   PermitRootLogin no
+   PasswordAuthentication no
+   KbdInteractiveAuthentication no
+   PubkeyAuthentication yes
+   EOF
+   sudo sshd -t && sudo systemctl restart ssh
+   ```
+   Luego se eliminaron las reglas inbound TCP `:22` de `bootstrap/dev-agents.tf` y se aplicó vía Jenkins.
+
+### Verificación en vivo
+
+- `sudo ss -tlnp | grep :22` en `dev-agents` → únicamente `127.0.0.1:22`.
+- `ssh dev-agents` desde Windows → login por email OTP (`Allow Humano`) y acceso a `ops@dev-agents` OK.
+- `ssh ops@10.11.11.82` (LAN directa) → `Connection timed out` (bloqueado por Proxmox Firewall + `sshd` en loopback).
