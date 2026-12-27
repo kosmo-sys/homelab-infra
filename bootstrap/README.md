@@ -834,3 +834,75 @@ sudo systemctl restart fail2ban && sudo fail2ban-client status sshd
 - Reconstruir la plantilla `9000` en `Prodsys` y `Gamesys` con el script corregido (zona horaria, `/etc/machine-id` y `fail2ban`).
 - Llave de Android en `infisical`: no agregada, a la espera de Mal.
 - Punto 5 de la sección 22 (`ops` fuera del grupo `docker` en `dev-agents`): sin cambios, es el comportamiento esperado.
+
+## 25. Acceso humano a `qa-staging` por Tailscale y resolvedor local de QA en `dev-agents` (parcial, 2026-12-27 13:30 -03)
+
+**Objetivo aprobado por Mal:** que el acceso humano a las apps QA (`http://<slug>.qa.kosmosys.work/`) y a `qa-staging` sea por Tailscale, reemplazando el registro `*.qa.kosmosys.work A 10.11.11.83` creado por `homelab-infra-deploy` Build #39 (commit `37391bc`). Como `dev-agents` no está en Tailscale a propósito, necesita un resolvedor local que siga devolviendo la IP LAN `10.11.11.83`.
+
+### 25.1 `qa-staging`: Tailscale instalado, sin unir
+
+**Qué se hizo:** se instaló Tailscale en `qa-staging` con el mismo instalador de la sección 5:
+
+```bash
+curl -fsSL https://tailscale.com/install.sh | sudo sh
+```
+
+**Verificado en vivo (2026-12-27 13:26 -03):** `tailscale version` → `1.106.6`; `tailscaled` `enabled` + `active`.
+
+**Lo que falló:** se intentó `sudo tailscale up --auth-key=file:/root/ts-authkey --ssh=false --accept-dns=false --hostname=qa-staging`. La llave se pasó como archivo `root:root` `0600`, sin mostrarla ni dejarla en la línea de comandos, y se borró con `shred` justo después (en `qa-staging`, en `notesys-w` y en la copia intermedia). El plano de control respondió `invalid key: API key ... not valid`. `qa-staging` sigue `Logged out` y **no tiene IP Tailscale**. `/etc/resolv.conf` sigue siendo el symlink a `/run/systemd/resolve/resolv.conf` con `1.1.1.1` y `9.9.9.9`.
+
+**Sin cambios:** [`qa-dns.tf`](./qa-dns.tf) sigue con `*.qa.kosmosys.work A 10.11.11.83`, porque no hay IP Tailscale que poner. El firewall de `qa-staging` no cambió.
+
+**Para terminar, con una auth key válida** (archivo `/root/ts-authkey`, `0600`), **paso obligatorio también al recrear `qa-staging`**:
+
+```bash
+curl -fsSL https://tailscale.com/install.sh | sudo sh
+sudo tailscale up --auth-key=file:/root/ts-authkey --ssh=false --accept-dns=false --hostname=qa-staging
+sudo shred -u /root/ts-authkey
+sudo tailscale ip -4
+ls -la /etc/resolv.conf          # symlink a /run/systemd/resolve/resolv.conf
+grep '^nameserver' /etc/resolv.conf   # solo 1.1.1.1 y 9.9.9.9
+```
+
+Después: deshabilitar **Key expiry** del nodo `qa-staging` en el panel de Tailscale, poner esa IP en `qa-dns.tf` y aplicar con `homelab-infra-deploy` tras aprobación.
+
+### 25.2 `dev-agents`: resolvedor local `dnsmasq` para `*.qa.kosmosys.work`
+
+**Qué hace:** [`dev-agents-qa-resolver.sh`](./dev-agents-qa-resolver.sh) instala `dnsmasq` escuchando solo en `127.0.0.1:53` y configura:
+
+- `/etc/dnsmasq.d/qa-local.conf`: `address=/.qa.kosmosys.work/10.11.11.83`, `no-resolv`, upstreams `1.1.1.1` y `9.9.9.9`, y lee `/etc/hosts`.
+- `/etc/default/dnsmasq`: `IGNORE_RESOLVCONF=yes`.
+- `/etc/systemd/resolved.conf.d/qa-local-dnsmasq.conf`: `DNS=127.0.0.1` y `Domains=~.`, así `systemd-resolved` manda todas las consultas a `dnsmasq`.
+
+No toca el symlink `/etc/resolv.conf` ni `/etc/cloud/templates/hosts.debian.tmpl`. Es idempotente.
+
+**Por qué así:** `/etc/hosts` no admite comodines, y `systemd-resolved` no permite respuestas locales por dominio. `dnsmasq` en localhost resuelve el comodín y reenvía el resto sin cambiar los DNS de la VM.
+
+**Paso obligatorio al recrear `dev-agents`** (copiar el script desde el repo y ejecutarlo):
+
+```bash
+sudo bash bootstrap/dev-agents-qa-resolver.sh
+```
+
+**Verificado en vivo (2026-12-27 13:29 -03):**
+
+| Comprobación | Resultado |
+| --- | --- |
+| `dnsmasq` y `systemd-resolved` | ambos `active`; `dnsmasq` `enabled` |
+| Puertos 53 | `dnsmasq` solo en `127.0.0.1:53` (UDP/TCP); `systemd-resolved` en `127.0.0.53` y `127.0.0.54` |
+| `resolvectl status` global | `DNS Servers 127.0.0.1`, `DNS Domain ~.` |
+| `getent` `prueba.qa.kosmosys.work`, `otro-slug.qa.kosmosys.work`, `qa.kosmosys.work`, `caddy-smoke.qa.kosmosys.work` | `10.11.11.83` |
+| Respuesta directa de `dnsmasq` (`127.0.0.1`) para `prueba.qa.kosmosys.work` | `10.11.11.83`, TTL `0` (respuesta local). El DNS público `1.1.1.1` hoy también devuelve `10.11.11.83` pero con TTL `300`, porque el registro todavía apunta a la LAN |
+| `gitlab`, `jenkins`, `plane.kosmosys.work` | `10.11.11.81` (desde `/etc/hosts`; `dnsmasq` responde TTL `0`, mientras `1.1.1.1` devuelve `100.83.196.69`) |
+| `github.com`, `deb.debian.org`, `registry-1.docker.io` | resuelven |
+| `https://gitlab.kosmosys.work/` / `https://github.com/` | `302` / `200` |
+| `/etc/resolv.conf` | sigue symlink a `/run/systemd/resolve/resolv.conf` |
+| `cloud-init single --name update_etc_hosts` | `/etc/hosts` sin cambios; la línea `10.11.11.81 gitlab.kosmosys.work jenkins.kosmosys.work plane.kosmosys.work` se mantiene |
+
+**`homelab-pipelines`:** ningún smoke test depende de que `*.qa.kosmosys.work` resuelva a la IP LAN. El healthcheck de `deploy-qa` consulta `http://127.0.0.1:<puerto QA>` y la comprobación del proxy usa `curl -H "Host: <slug>.qa.kosmosys.work" http://127.0.0.1...` dentro de `qa-staging`. El deploy entra por SSH a `QA_HOST` (`10.11.11.83` por defecto) desde Jenkins en `devops-core`, por la LAN, y eso no cambia. No se modificó `homelab-pipelines`.
+
+### Pendiente
+
+- Auth key de Tailscale válida para unir `qa-staging`.
+- Cambiar `qa-dns.tf` a la IP Tailscale de `qa-staging` y aprobar el plan en Jenkins.
+- Verificar desde `notesys-w` SSH y el puerto 80 hacia la IP Tailscale de `qa-staging`.
