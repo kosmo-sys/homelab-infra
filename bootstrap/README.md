@@ -448,3 +448,21 @@ Already up to date: 0.1.7 (sha256: e0552b7b636cb67195c179a63a8df2b02c759f694a46e
 - `grep -c '10.11.11.81'` → `/etc/cloud/templates/hosts.debian.tmpl:1` y `/etc/hosts:1` (sin duplicados).
 - `getent hosts` → `10.11.11.81` para `gitlab.kosmosys.work`, `jenkins.kosmosys.work` y `plane.kosmosys.work`.
 - `curl -sI https://gitlab.kosmosys.work` → `HTTP/2 302`.
+
+## 15. Service Token de `dev-agents` sincronizado a Infisical (`dev-agents-access`)
+
+**Que hace:** OpenTofu copia `client_id` y `client_secret` del Service Token `dev-agents-coding-bot` (`cloudflare_zero_trust_access_service_token.dev_agents_bot`) a Infisical como `CF_ACCESS_CLIENT_ID` y `CF_ACCESS_CLIENT_SECRET`, en el proyecto `dev-agents-access` (`609153be-30a0-4ff4-a19e-541fe7ce1bd9`), entorno `prod`, carpeta `/`.
+
+**Para que sirve:** Infisical queda como fuente de verdad de esas credenciales (antes solo existian como outputs sensibles en el state remoto de GitLab). El operador las copia una sola vez desde Infisical al almacen local de cada coding bot, que luego entra por `ssh-dev.kosmosys.work` sin Tailscale.
+
+**Configuracion (GitOps):**
+- `bootstrap/seed-vms.tf`: provider `infisical` (`source = "infisical/infisical"`, `version = "~> 0.20"`; Jenkins instalo `v0.20.37`).
+- `bootstrap/dev-agents-ssh.tf`: `provider "infisical"` con `host = "https://infisical.kosmosys.work"` y los recursos `infisical_secret.dev_agents_bot_client_id` / `infisical_secret.dev_agents_bot_client_secret`.
+- Autenticacion sin secretos nuevos: `withInfisical` deja en memoria el token de corta duracion de `jenkins-infra` en `INFISICAL_TOKEN`, y el provider lo usa automaticamente (Machine Identity Token Auth). `jenkins-infra` es `Admin` solo en `dev-agents-access` y sigue como `Viewer` en `platform-infra` y `platform-notifications`.
+- `homelab-pipelines` `vars/infisicalProjects.groovy` (`7b2a0cd`): mapa `dev-agents-access` -> `609153be-30a0-4ff4-a19e-541fe7ce1bd9`.
+
+**Al rotar el Service Token:** basta con que `homelab-infra-deploy` vuelva a aplicar; los dos secretos en `dev-agents-access` se actualizan solos.
+
+### Verificacion en vivo (2026-12-27)
+- Jenkins `homelab-infra-deploy` Build #29 (`homelab-infra` `62d4e43`): `Plan: 2 to add, 0 to change, 0 to destroy.`, aprobado por el operador en la puerta de aprobacion, `Apply complete! Resources: 2 added, 0 changed, 0 destroyed.`
+- Los valores aparecen como `(sensitive value)` en el log; ningun secreto se imprimio.
