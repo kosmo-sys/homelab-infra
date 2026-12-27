@@ -193,3 +193,27 @@ docker exec jenkins docker run --rm golang:1.24.13-bookworm gcc --version
 
 - Prueba de bind-mount: un archivo creado por `jenkins` en `/var/jenkins_home/workspace/_bindtest` fue visible dentro de `golang:1.24.13-bookworm` montado con `-v "$W:/src"`; con `--user "$(id -u):$(id -g)"` los archivos nuevos quedan como `1000:1000` (usuario `jenkins`), así Jenkins puede limpiar el workspace.
 - `https://jenkins.kosmosys.work/login` respondió **HTTP 200** después de recrear `jenkins`.
+
+## Zona horaria `America/Santiago` (verificado en vivo, 2026-12-27)
+
+Los contenedores no heredan la zona horaria de la VM: sin `TZ` quedan en UTC. Por eso cada servicio de los stacks declara `TZ: America/Santiago`.
+
+- [`infisical/compose.yaml`](./infisical/compose.yaml): `TZ` en `caddy`, `backend`, `db` y `redis`.
+- [`devops-core/compose.yaml`](./devops-core/compose.yaml): `TZ` en `caddy`, `gitlab`, `jenkins`, `jenkins-docker`, `loki`, `grafana` y `notify-router`. Jenkins además lleva `-Duser.timezone=America/Santiago` dentro de `JAVA_OPTS` (se conservaron `-Xmx1536m` y `-Djenkins.install.runSetupWizard=true`).
+- [`plane/compose.yaml`](./plane/compose.yaml): `TZ` en los 13 servicios de Plane.
+
+Las imágenes basadas en Alpine sin `tzdata` (`ghcr.io/caddybuilds/caddy-cloudflare`, `docker:27.5.1-dind`, `plane-frontend`, `plane-space`, `plane-admin`, `plane-live`, `plane-proxy` y `pgsty/silo`) ignoran `TZ` porque no existe `/usr/share/zoneinfo`. En esos servicios se montan además, en solo lectura, `/etc/localtime` y `/usr/share/zoneinfo` del host, que ya está en `America/Santiago`.
+
+Verificado con `docker exec <contenedor> date`: todos responden `-03`.
+
+| Contenedor | `date` |
+| --- | --- |
+| `infisical-caddy`, `infisical-backend`, `infisical-db`, `infisical-redis` | `Sun Dec 27 03:23:02 -03 2026` |
+| `devops-caddy`, `gitlab`, `jenkins`, `jenkins-docker`, `loki`, `grafana`, `notify-router` | `Sun Dec 27 03:25:44 -03 2026` |
+| los 12 contenedores de Plane en ejecución | `Sun Dec 27 03:25:43/44 -03 2026` |
+
+El proceso de Jenkins arranca con `-Duser.timezone=America/Santiago` (visto en la línea de comandos de `jenkins.war`).
+
+`jenkins` sí se recreó: `homelab-infra-deploy` Build #31 (`qa-staging`) ya había terminado en `SUCCESS` (`Approved by Kamal Fontirroig`, `2026-12-27 06:07 UTC` = `03:07 -03`) y no había ningún build sin resultado.
+
+Después del cambio, desde `notesys-w`: `plane` HTTP 200, `gitlab` 302, `grafana` 302, `infisical` 200, `jenkins` 403 en `/` sin sesión (igual que antes).

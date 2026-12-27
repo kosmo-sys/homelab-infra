@@ -28,6 +28,8 @@ AllowAgentForwarding no
 ' \
   --write '/etc/ssh/sshd_config.d/99-localhost-only.conf.disabled:ListenAddress 127.0.0.1
 ' \
+  --timezone America/Santiago
+  --run-command 'echo America/Santiago > /etc/timezone'
   --truncate /etc/machine-id
 
 qm destroy "$VMID" --purge 2>/dev/null || true

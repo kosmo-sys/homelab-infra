@@ -46,6 +46,7 @@ chmod +x build-template-9000.sh
 - **Debian 12 Cloud (`bookworm`)** + `qemu-guest-agent` + `cloud-guest-utils` (para que Proxmox lea IPs y redimensione discos en caliente).
 - **Docker Engine + Compose plugin** y **Grafana Alloy** preinstalados y habilitados.
 - **`sshd` endurecido + `fail2ban`**: sin root, sin contraseña, solo llave `ed25519`. Deja listo `99-localhost-only.conf.disabled` (`ListenAddress 127.0.0.1`) para que Ansible lo active justo después de configurar `cloudflared` en Prod y `dev-agents`.
+- **Zona horaria `America/Santiago`**: `virt-customize --timezone America/Santiago` y `/etc/timezone` con `America/Santiago`, para que toda VM clonada de la plantilla `9000` nazca en hora de Chile. La plantilla ya construida no incluye este paso hasta volver a ejecutar el script en cada nodo.
 
 ---
 

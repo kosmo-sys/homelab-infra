@@ -8,11 +8,15 @@ services:
       - jenkins
       - grafana
     env_file: .env
+    environment:
+      - TZ=America/Santiago
     ports:
       - "80:80"
       - "443:443"
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - /etc/localtime:/etc/localtime:ro
+      - /usr/share/zoneinfo:/usr/share/zoneinfo:ro
       - caddy_data:/data
       - caddy_config:/config
     networks:
@@ -41,6 +45,7 @@ services:
         sidekiq['concurrency'] = 10
         prometheus_monitoring['enable'] = false
         gitlab_rails['usage_ping_enabled'] = false
+      TZ: America/Santiago
     volumes:
       - gitlab_config:/etc/gitlab
       - gitlab_logs:/var/log/gitlab
@@ -65,7 +70,8 @@ services:
       - jenkins_home:/var/jenkins_home
       - jenkins-docker-certs:/certs/client:ro
     environment:
-      - JAVA_OPTS=-Xmx1536m -Djenkins.install.runSetupWizard=true
+      - JAVA_OPTS=-Xmx1536m -Djenkins.install.runSetupWizard=true -Duser.timezone=America/Santiago
+      - TZ=America/Santiago
       # Docker CLI -> sidecar jenkins-docker (DinD) por TLS mutuo.
       - DOCKER_HOST=tcp://jenkins-docker:2376
       - DOCKER_TLS_VERIFY=1
@@ -86,11 +92,14 @@ services:
       DOCKER_TLS_CERTDIR: /certs
       # El certificado TLS del daemon debe incluir el nombre DNS del servicio.
       DOCKER_TLS_SAN: DNS:jenkins-docker
+      TZ: America/Santiago
     volumes:
       - jenkins-docker-certs:/certs/client
       - jenkins-docker-data:/var/lib/docker
       # Mismo volumen que jenkins: permite -v "${WORKSPACE}:/src" desde los pipelines.
       - jenkins_home:/var/jenkins_home
+      - /etc/localtime:/etc/localtime:ro
+      - /usr/share/zoneinfo:/usr/share/zoneinfo:ro
     networks:
       - devops
 
@@ -99,6 +108,8 @@ services:
     container_name: loki
     restart: unless-stopped
     command: -config.file=/etc/loki/loki-config.yml
+    environment:
+      - TZ=America/Santiago
     ports:
       - "3100:3100"
     volumes:
@@ -118,6 +129,7 @@ services:
     env_file: .env
     environment:
       - GF_SERVER_ROOT_URL=https://grafana.kosmosys.work
+      - TZ=America/Santiago
     volumes:
       - grafana_data:/var/lib/grafana
       - ./grafana-datasources.yml:/etc/grafana/provisioning/datasources/loki.yml:ro
@@ -131,6 +143,8 @@ services:
     container_name: notify-router
     restart: unless-stopped
     env_file: .env.notify-router
+    environment:
+      - TZ=America/Santiago
     networks:
       - devops
 

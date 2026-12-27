@@ -80,8 +80,12 @@ x-app-env: &app-env
 services:
   web:
     image: makeplane/plane-frontend:${APP_RELEASE:-stable}
+    volumes:
+      - /etc/localtime:/etc/localtime:ro
+      - /usr/share/zoneinfo:/usr/share/zoneinfo:ro
     restart: unless-stopped
     environment:
+      TZ: America/Santiago
       WEB_ASSET_RATE_LIMIT: ${WEB_ASSET_RATE_LIMIT:-3000}
     depends_on:
       - api
@@ -89,16 +93,25 @@ services:
 
   space:
     image: makeplane/plane-space:${APP_RELEASE:-stable}
+    volumes:
+      - /etc/localtime:/etc/localtime:ro
+      - /usr/share/zoneinfo:/usr/share/zoneinfo:ro
     restart: unless-stopped
     depends_on:
       - api
       - worker
       - web
+    environment:
+      TZ: America/Santiago
 
   admin:
     image: makeplane/plane-admin:${APP_RELEASE:-stable}
+    volumes:
+      - /etc/localtime:/etc/localtime:ro
+      - /usr/share/zoneinfo:/usr/share/zoneinfo:ro
     restart: unless-stopped
     environment:
+      TZ: America/Santiago
       ADMIN_ASSET_RATE_LIMIT: ${ADMIN_ASSET_RATE_LIMIT:-3000}
     depends_on:
       - api
@@ -107,8 +120,12 @@ services:
   live:
     stop_grace_period: 30s
     image: makeplane/plane-live:${APP_RELEASE:-stable}
+    volumes:
+      - /etc/localtime:/etc/localtime:ro
+      - /usr/share/zoneinfo:/usr/share/zoneinfo:ro
     restart: unless-stopped
     environment:
+      TZ: America/Santiago
       <<: [*live-env, *redis-env]
     depends_on:
       - api
@@ -121,6 +138,7 @@ services:
     volumes:
       - logs_api:/code/plane/logs
     environment:
+      TZ: America/Santiago
       <<: [*app-env, *db-env, *redis-env, *minio-env, *aws-s3-env, *proxy-env]
     depends_on:
       - plane-db
@@ -134,6 +152,7 @@ services:
     volumes:
       - logs_worker:/code/plane/logs
     environment:
+      TZ: America/Santiago
       <<: [*app-env, *db-env, *redis-env, *minio-env, *aws-s3-env, *proxy-env]
     depends_on:
       - api
@@ -148,6 +167,7 @@ services:
     volumes:
       - logs_beat-worker:/code/plane/logs
     environment:
+      TZ: America/Santiago
       <<: [*app-env, *db-env, *redis-env, *minio-env, *aws-s3-env, *proxy-env]
     depends_on:
       - api
@@ -162,6 +182,7 @@ services:
     volumes:
       - logs_migrator:/code/plane/logs
     environment:
+      TZ: America/Santiago
       <<: [*app-env, *db-env, *redis-env, *minio-env, *aws-s3-env, *proxy-env]
     depends_on:
       - plane-db
@@ -172,6 +193,7 @@ services:
     restart: unless-stopped
     command: postgres -c 'max_connections=1000'
     environment:
+      TZ: America/Santiago
       <<: *db-env
     volumes:
       - pgdata:/var/lib/postgresql/data
@@ -181,11 +203,14 @@ services:
     restart: unless-stopped
     volumes:
       - redisdata:/data
+    environment:
+      TZ: America/Santiago
 
   plane-mq:
     image: rabbitmq:3.13.6-management-alpine
     restart: unless-stopped
     environment:
+      TZ: America/Santiago
       <<: *mq-env
     volumes:
       - rabbitmq_data:/var/lib/rabbitmq
@@ -195,21 +220,27 @@ services:
     restart: unless-stopped
     command: server /export --console-address ":9090"
     environment:
+      TZ: America/Santiago
       <<: *minio-env
     volumes:
       - uploads:/export
+      - /etc/localtime:/etc/localtime:ro
+      - /usr/share/zoneinfo:/usr/share/zoneinfo:ro
 
   proxy:
     image: makeplane/plane-proxy:${APP_RELEASE:-stable}
     container_name: plane-proxy
     restart: unless-stopped
     environment:
+      TZ: America/Santiago
       <<: *proxy-env
     ports:
       - "127.0.0.1:8088:80"
     volumes:
       - proxy_config:/config
       - proxy_data:/data
+      - /etc/localtime:/etc/localtime:ro
+      - /usr/share/zoneinfo:/usr/share/zoneinfo:ro
     depends_on:
       - web
       - api
