@@ -181,6 +181,15 @@ resource "proxmox_virtual_environment_firewall_rules" "devops_core" {
     action  = "ACCEPT"
     proto   = "tcp"
     dport   = "443"
+    source  = "10.50.0.0/24"
+    comment = "Prod DMZ (VLAN 50) -> GitLab HTTPS (Registry auth realm)"
+  }
+
+  rule {
+    type    = "in"
+    action  = "ACCEPT"
+    proto   = "tcp"
+    dport   = "443"
     source  = "10.11.11.82/32"
     comment = "HTTPS (Caddy: GitLab/Jenkins/Plane) desde dev-agents"
   }

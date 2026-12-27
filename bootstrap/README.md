@@ -277,7 +277,7 @@ Verificación: `Successfully configured the backend "http"!` y el estado **`boot
 
 **Para qué sirve:** impedir cualquier acceso desde la LAN local (`10.11.11.0/24`) hacia `infisical` y `devops-core` a nivel de hipervisor (antes de que los paquetes toquen Docker), manteniendo acceso admin exclusivo por Tailscale y dejando abiertas únicamente las rutas puntuales desde Prod DMZ (`VLAN 50`, `10.50.0.0/24`):
 - **`infisical` (`180`)**: UDP `41641` (Tailscale WireGuard) + TCP `8080` solo desde `10.50.0.0/24` (Infisical Agent).
-- **`devops-core` (`181`)**: UDP `41641` (Tailscale WireGuard) + TCP `3100` (Loki) y TCP `5050` (GitLab Registry) solo desde `10.50.0.0/24`.
+- **`devops-core` (`181`)**: UDP `41641` (Tailscale WireGuard) + TCP `3100` (Loki), TCP `5050` (GitLab Registry) y TCP `443` (GitLab HTTPS / auth realm del Registry) solo desde `10.50.0.0/24`. Regla manual compañera en pfSense (`PROD_DMZ`): permitir `TCP 10.50.0.0/24 -> 10.11.11.81:443` (descripción `"PROD VMs registry de GitLab"`), ubicada justo encima de `"Block LAN & pfSense UI"`.
 - **Proxmox hosts (`Prodsys` y `Gamesys`)**: reglas de cluster permitiendo `tailscale0` y UDP `41641`. Otras VMs sin `firewall = true` en su NIC no se ven afectadas.
 
 ### Comandos verificados
