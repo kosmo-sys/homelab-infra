@@ -117,6 +117,15 @@ resource "proxmox_virtual_environment_firewall_rules" "infisical" {
     source  = "10.11.11.83/32"
     comment = "qa-staging -> Infisical"
   }
+
+  rule {
+    type    = "in"
+    action  = "ACCEPT"
+    proto   = "tcp"
+    dport   = "8080"
+    source  = "10.11.11.82/32"
+    comment = "dev-agents -> Infisical (lectura de SAIL_API_KEY para OpenCode)"
+  }
 }
 
 # --- 3. Firewall de VM: devops-core (VMID 181 en Gamesys) ---------------------

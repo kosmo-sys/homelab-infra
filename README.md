@@ -80,6 +80,8 @@ Infraestructura como código (OpenTofu, Docker Compose, scripts de bootstrap) de
 | Jenkins | `jenkins` se recreó con la zona nueva porque `homelab-infra-deploy` Build #31 ya estaba en `SUCCESS`. | Listo |
 | Plantilla `9000` y VMs futuras | [`bootstrap/packer-or-cloudinit/build-template-9000.sh`](./bootstrap/packer-or-cloudinit/build-template-9000.sh) agrega `virt-customize --timezone America/Santiago`. La plantilla ya construida en Proxmox no se reconstruyó (no hay acceso SSH a los nodos), así que los clones actuales siguen naciendo en UTC hasta reconstruirla. Mientras tanto, fijar la zona con `timedatectl` al crear cada VM. El scaffold de proyectos nuevos (`ansible/playbooks/bootstrap-prod-app.yml`) fija `America/Santiago` en el primer paso del bootstrap. | Script listo; plantilla existente sin reconstruir. Desde la sección 24 el script también escribe `/etc/timezone` (antes esa línea no llegaba a `virt-customize` por falta de `\\`) y el drop-in de `fail2ban`. |
 
+| Clave de Sail Research para OpenCode en dev-agents: regla de entrada TCP 8080 en infisical desde 10.11.11.82/32 | Declarada en bootstrap/firewall.tf; pendiente de aprobación y apply en homelab-infra-deploy. Pasos de Infisical para Mal en la sección 27 de bootstrap/README.md | Pendiente de apply | bootstrap/firewall.tf |
+
 ## Regla de secretos
 
 Nunca se suben secretos a este repo (`.gitignore` bloquea `*.tfvars`, `*.tfstate*` y `.env`). Las llaves reales viven en **Infisical** (`https://infisical.kosmosys.work`, proyecto `platform-infra`) o en archivos `.env` locales dentro de cada VM (`chmod 600`).

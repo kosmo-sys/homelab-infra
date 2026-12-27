@@ -965,3 +965,27 @@ Al recrear `dev-agents`, volver a ejecutar `sudo bash bootstrap/dev-agents-qa-re
 - Aprobación de Mal del plan de `homelab-infra-deploy` que cambia el registro DNS.
 - Deshabilitar **Key expiry** de `qa-staging` en el panel de Tailscale.
 - Después del apply: comprobar que `*.qa.kosmosys.work` resuelve a `100.91.79.110` desde `notesys-w` y sigue en `10.11.11.83` en `dev-agents`.
+
+## 27. Infisical para la clave de Sail Research de OpenCode en `dev-agents` (2026-12-27)
+
+OpenCode en `dev-agents` usará DeepSeek V4.1 Flash 1214 de Sail Research. La clave `SAIL_API_KEY` se guarda en Infisical y un timer de root en `dev-agents` la copia a `/etc/opencode/sail.env` (detalle en `homelab-devtools`, `docs/AGENTES-NATIVOS.md`).
+
+**Firewall.** `dev-agents` (`10.11.11.82`) no alcanzaba Infisical (`10.11.11.80:8080`, timeout). La salida de `dev-agents` tiene política `ACCEPT` y solo bloquea los hipervisores, la administración de pfSense y la VLAN 50, así que no hizo falta cambiarla. La entrada de la VM `infisical` tiene política `DROP` y solo permitía `8080` desde `10.50.0.0/24` y `qa-staging` (`10.11.11.83`). Se agregó en `bootstrap/firewall.tf` una regla de entrada TCP `8080` en `infisical` desde `10.11.11.82/32`. Se aplica con `homelab-infra-deploy` después de la aprobación de Mal.
+
+**Pasos de Mal en Infisical** (no los podemos hacer nosotros):
+
+1. Crear el proyecto `dev-agents-models` y, en su entorno `prod`, el secreto `SAIL_API_KEY` con la clave de Sail.
+2. En **Access Control → Machine Identities**, crear `dev-agents-models-reader` con rol de organización **No Access**.
+3. Dentro del proyecto `dev-agents-models`, agregar esa identidad con rol **Viewer**.
+4. En la identidad, usar **Universal Auth** y crear un Client Secret.
+5. Guardar el Client ID y el Client Secret en `dev-agents` sin mostrarlos, desde `notesys-w`, con la entrada estándar:
+
+```powershell
+# Pegar las dos líneas y terminar con Ctrl+Z y Enter
+@"
+INFISICAL_CLIENT_ID=<client id>
+INFISICAL_CLIENT_SECRET=<client secret>
+"@ | ssh -o BatchMode=yes dev-agents "sudo bash /tmp/install-opencode.sh --sail-credentials-stdin"
+```
+
+Antes hay que copiar `scripts/install-opencode.sh` y `scripts/fetch-sail-key` de `homelab-devtools` a `/tmp/` de `dev-agents`. El timer vuelve a intentarlo cada 5 minutos. `devbot` podrá leer la clave porque queda en el entorno del servidor de OpenCode; conviene que sea una clave dedicada de Sail.
