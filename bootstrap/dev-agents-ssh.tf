@@ -17,8 +17,6 @@ variable "cloudflare_zone_id" {
   description = "Cloudflare Zone ID para kosmosys.work (inyectado desde Infisical via TF_VAR_cloudflare_zone_id)"
 }
 
-}
-
 resource "cloudflare_zero_trust_tunnel_cloudflared" "dev_agents_tunnel" {
   account_id = var.cloudflare_account_id
   name       = "dev-agents"
