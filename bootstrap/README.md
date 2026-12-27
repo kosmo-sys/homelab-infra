@@ -989,3 +989,27 @@ INFISICAL_CLIENT_SECRET=<client secret>
 ```
 
 Antes hay que copiar `scripts/install-opencode.sh` y `scripts/fetch-sail-key` de `homelab-devtools` a `/tmp/` de `dev-agents`. El timer vuelve a intentarlo cada 5 minutos. `devbot` podrá leer la clave porque queda en el entorno del servidor de OpenCode; conviene que sea una clave dedicada de Sail.
+
+
+## 28. Logs de contenedores de QA hacia Loki con Grafana Alloy (verificado en vivo, 2026-12-27 15:34 -03)
+
+**Qué pasaba:** `/etc/alloy/config.alloy` de `qa-staging` era la configuración de ejemplo del paquete (métricas unix sin destino) y no enviaba ningún log a Loki. Por eso un dashboard de logs por proyecto no habría mostrado nada de QA.
+
+**Qué se cambió:** se instaló a mano [`compose/qa-staging/alloy-config.alloy`](../compose/qa-staging/alloy-config.alloy), basado en [`ansible/templates/alloy-config.alloy.j2`](../ansible/templates/alloy-config.alloy.j2) de las VMs Prod. Diferencias para QA:
+
+- `qa-staging` aloja todas las apps QA, así que `project` se deriva de la etiqueta `com.docker.compose.project` quitando el prefijo `hl-` (deploy-qa usa `docker compose -p hl-<slug>`).
+- Los contenedores que no pertenecen a `hl-<slug>` (por ejemplo el proxy compartido `qa-caddy`) quedan con `project="qa-shared"`.
+- `env="qa"` y `host="qa-staging"` fijos; `service` sale de la etiqueta de servicio de compose y `container` del nombre del contenedor.
+- Destino `http://10.11.11.81:3100/loki/api/v1/push`, sin autenticación (igual que Prod hoy).
+- El usuario `alloy` se agregó al grupo `docker` para poder leer `/var/run/docker.sock`.
+
+No hay cambios de OpenTofu: la salida de `qa-staging` tiene política `ACCEPT` y `devops-core` ya permite la entrada TCP 3100 desde `qa-staging` (`bootstrap/firewall.tf`). Desde `qa-staging`, `http://10.11.11.81:3100/loki/api/v1/labels` respondió 200.
+
+**Paso manual al crear o recrear `qa-staging`** (desde `notesys-w`, raíz del repo):
+
+```powershell
+scp compose\qa-staging\alloy-config.alloy ops@100.91.79.110:/tmp/alloy-config.alloy
+ssh ops@100.91.79.110 "sudo install -m 0644 -o root -g root /tmp/alloy-config.alloy /etc/alloy/config.alloy && sudo usermod -aG docker alloy && sudo alloy fmt /etc/alloy/config.alloy > /dev/null && sudo systemctl restart alloy && systemctl is-active alloy"
+```
+
+**Verificado en vivo:** se guardó la configuración anterior en `/etc/alloy/config.alloy.sample-20261227`. Se levantó un contenedor temporal `dev43-alloy-probe` con `com.docker.compose.project=hl-alloy-probe` y `com.docker.compose.service=probe` que escribió líneas normales y líneas `ERROR`. En Loki apareció la serie `{project="alloy-probe", env="qa", host="qa-staging", service="probe", container="dev43-alloy-probe"}` con las 12 líneas. El contenedor y la imagen temporal `alpine:3` se borraron después.

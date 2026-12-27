@@ -1,0 +1,58 @@
+// Managed manually (see homelab-infra bootstrap/README.md) — Grafana Alloy for qa-staging.
+// Ships Docker container logs from the shared QA VM to Loki on devops-core (TCP 3100, push-only).
+// project = <slug> derived from the compose project "hl-<slug>" created by deploy-qa.
+// Containers outside hl-<slug> (for example the shared proxy qa-caddy) get project="qa-shared".
+
+discovery.docker "containers" {
+  host             = "unix:///var/run/docker.sock"
+  refresh_interval = "15s"
+}
+
+discovery.relabel "container_labels" {
+  targets = discovery.docker.containers.targets
+
+  rule {
+    source_labels = ["__meta_docker_container_name"]
+    regex         = "/(.*)"
+    target_label  = "container"
+  }
+
+  rule {
+    source_labels = ["__meta_docker_container_label_com_docker_compose_service"]
+    target_label  = "service"
+  }
+
+  rule {
+    target_label = "project"
+    replacement  = "qa-shared"
+  }
+
+  rule {
+    source_labels = ["__meta_docker_container_label_com_docker_compose_project"]
+    regex         = "hl-(.+)"
+    target_label  = "project"
+  }
+
+  rule {
+    target_label = "env"
+    replacement  = "qa"
+  }
+
+  rule {
+    target_label = "host"
+    replacement  = "qa-staging"
+  }
+}
+
+loki.source.docker "qa_logs" {
+  host             = "unix:///var/run/docker.sock"
+  targets          = discovery.relabel.container_labels.output
+  forward_to       = [loki.write.homelab_loki.receiver]
+  refresh_interval = "15s"
+}
+
+loki.write "homelab_loki" {
+  endpoint {
+    url = "http://10.11.11.81:3100/loki/api/v1/push"
+  }
+}
