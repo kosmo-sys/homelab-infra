@@ -7,7 +7,9 @@ Infraestructura como código (OpenTofu, Docker Compose, scripts de bootstrap) de
 - **[`bootstrap/README.md`](./bootstrap/README.md)** — Preparación de red, hosts Proxmox, Plantilla VM `9000`, Seed VMs con OpenTofu y Tailscale.
 - **[`compose/README.md`](./compose/README.md)** — Stacks Docker Compose (`infisical` y `devops-core`) y HTTPS privado por Tailscale con Caddy + Cloudflare DNS-01.
 
-## Estado actual (Fase 0)
+## Estado verificado en vivo
+
+### Fase 0 — Base, Seed VMs y Acceso Privado
 
 | Paso | Estado | Referencia |
 | --- | --- | --- |
@@ -16,8 +18,19 @@ Infraestructura como código (OpenTofu, Docker Compose, scripts de bootstrap) de
 | 3. Plantilla Debian 12 VM `9000` (Docker, Alloy, `fail2ban`, `sshd` endurecido) | Listo | [`bootstrap/packer-or-cloudinit/build-template-9000.sh`](./bootstrap/packer-or-cloudinit/build-template-9000.sh) |
 | 4. Seed VMs `infisical` (`10.11.11.80`) y `devops-core` (`10.11.11.81`) con OpenTofu | Listo | [`bootstrap/seed-vms.tf`](./bootstrap/seed-vms.tf) |
 | 5. Tailscale con *Key expiry* deshabilitado en los 4 servidores | Listo | [`bootstrap/README.md`](./bootstrap/README.md) |
-| 6. Vault **Infisical** + Control Plane **`devops-core`** con HTTPS real (`*.kosmosys.work`) | Listo | [`compose/README.md`](./compose/README.md) |
-| 7. Cloudflare Zero Trust (`F0-05`: política `Allow Humano` + 0 puertos abiertos en router) | En curso | Fase 0 cierre |
+| 6. Vault **Infisical** + Control Plane **`devops-core`** (GitLab, Jenkins, Plane, Grafana+Loki) con HTTPS real (`*.kosmosys.work`) | Listo | [`compose/README.md`](./compose/README.md) |
+| 7. Proxmox Firewall solo-Tailscale en `infisical` y `devops-core` (LAN bloqueada, reglas puntuales para VLAN 50) | Listo | [`bootstrap/firewall.tf`](./bootstrap/firewall.tf) |
+| 8. Cloudflare Zero Trust: política reutilizable `Allow Humano` por OpenTofu | En despliegue | [`bootstrap/cloudflare-access.tf`](./bootstrap/cloudflare-access.tf) |
+
+### Fase 1 — GitOps Automático (GitLab + Jenkins + Infisical)
+
+| Componente verificado | Qué hace y por qué |
+| --- | --- |
+| **HTTP State Backend en GitLab** ([`bootstrap/backend.tf`](./bootstrap/backend.tf)) | Guarda el estado de OpenTofu (`bootstrap-seed-vms`) con bloqueo remoto en GitLab (`Project ID 1`), sin guardar `terraform.tfstate` en PCs locales. |
+| **Infisical `platform-infra` + `jenkins-infra`** | Proyecto central de secretos (8 llaves) leído en memoria por Jenkins vía Universal Auth (Machine Identity con rol `Viewer`, sin archivos `.env` en disco). |
+| **Imagen Jenkins personalizada** ([`compose/devops-core/Dockerfile.jenkins`](./compose/devops-core/Dockerfile.jenkins)) | Imagen `devops-core-jenkins:lts-jdk21` con OpenTofu `v1.13.13`, Infisical CLI `0.46.4` y `jq 1.7` + `extra_hosts` hacia `gitlab.kosmosys.work` (`100.83.196.69`). |
+| **Pipelines centralizados (`homelab/homelab-pipelines`)** | Registrado en Jenkins como *Global Trusted Pipeline Library* (`gitlab-homelab-read`). Este repo (`homelab-infra`) no tiene `Jenkinsfile` (anti-cheat y cero duplicación). |
+| **Job `homelab-infra-deploy` + Webhook automático** | Plugins **Generic Webhook Trigger** y **Lockable Resources** instalados. GitLab permite únicamente `jenkins.kosmosys.work, 100.83.196.69` en *Outbound requests* y dispara `tofu plan` automático en cada push a `master` con gate humano antes de `tofu apply`. |
 
 ## Regla de secretos
 
