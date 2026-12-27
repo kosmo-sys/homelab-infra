@@ -606,3 +606,64 @@ Si `/etc/resolv.conf` sigue siendo un archivo normal generado por Tailscale, res
 - `free -h` en `dev-agents`: `Mem: 3.8Gi` total (`480Mi` usados). En `qa-staging`: `Mem: 3.8Gi` total (`444Mi` usados). Ninguna sigue en `7.8Gi`.
 - Justo después del arranque el total visible bajó temporalmente a `3.3Gi` y fue subiendo hasta `3.8Gi` en pocos minutos, por el balloon (`virtio_balloon` cargado en ambas).
 - Tras el reinicio, `docker`, `cloudflared`, `devtools-update.timer` y `alloy` quedaron `active` en `dev-agents`, y `docker` y `alloy` `active` en `qa-staging`.
+
+## 20. Paso obligatorio al recrear `qa-staging`: llave SSH de deploy de Jenkins (`jenkins-deploy-qa`)
+
+**Qué hace:** autoriza en `qa-staging` (`ops@10.11.11.83`) la llave pública dedicada con la que Jenkins despliega a QA, versionada en [`bootstrap/jenkins_deploy_qa_id_ed25519.pub`](./jenkins_deploy_qa_id_ed25519.pub), y deja las host keys de la VM en Infisical para que Jenkins verifique el host con `StrictHostKeyChecking=yes`.
+
+```text
+ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFMF6KdnHUORhoQ+q07AeOaiHzHpuJzTykZVluz34sW9 jenkins-deploy-qa
+```
+
+Huella: `256 SHA256:ZCxmwjVUameY6d7iphJIh5z/4dnoCbpIbwFDj9Kv4cU jenkins-deploy-qa (ED25519)`.
+
+**Dónde vive la llave privada:** solo en Infisical, proyecto `platform-infra` (`5ff0ccde-6f0b-43c0-9eb5-58083a2e703f`), entorno `prod`. No se guarda en las credenciales de Jenkins ni en este repo.
+
+| Secreto en Infisical (`platform-infra` / `prod`) | Contenido |
+| --- | --- |
+| `QA_DEPLOY_SSH_PRIVATE_KEY` | Llave privada ed25519 `jenkins-deploy-qa` |
+| `QA_DEPLOY_SSH_KNOWN_HOSTS` | Host keys ED25519, ECDSA y RSA de `10.11.11.83` |
+
+**Por qué es obligatorio:** `cloud-init` solo instala `bootstrap/ops_id_ed25519.pub` (`unk@notesys-w`). Al recrear la VM se pierde la llave `jenkins-deploy-qa` y se regeneran las host keys de `sshd`, así que hay que volver a autorizar la llave pública y actualizar `QA_DEPLOY_SSH_KNOWN_HOSTS`; si no, `deploy-qa` falla con `Permission denied (publickey)` o con `Host key verification failed`.
+
+**Por qué no está en OpenTofu:** `bootstrap/qa-staging.tf` declara `keys = [local.ssh_public_key]` dentro de `initialization` y **no** tiene `lifecycle { ignore_changes = [initialization] }`. Agregar ahí la llave de deploy generaría un diff sobre la VM `qa-staging` existente. Por eso la llave se versiona como archivo y se autoriza como paso manual documentado.
+
+**Si se recrea la VM `qa-staging` (VMID `183`), este paso debe repetirse.**
+
+### Pasos
+
+1. **Volver a autorizar la llave versionada** (idempotente: si la llave ya está, no la duplica). Entrar a la VM con salto por `devops-core` (`ssh -J ops@100.83.196.69 ops@10.11.11.83`) y ejecutar ahí:
+
+   ```bash
+   KEY='ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFMF6KdnHUORhoQ+q07AeOaiHzHpuJzTykZVluz34sW9 jenkins-deploy-qa'
+   grep -qF AAAAC3NzaC1lZDI1NTE5AAAAIFMF6KdnHUORhoQ+q07AeOaiHzHpuJzTykZVluz34sW9 /home/ops/.ssh/authorized_keys || echo "$KEY" >> /home/ops/.ssh/authorized_keys
+   chmod 600 /home/ops/.ssh/authorized_keys
+   ssh-keygen -lf /home/ops/.ssh/authorized_keys
+   ```
+
+   Debe aparecer `SHA256:ZCxmwjVUameY6d7iphJIh5z/4dnoCbpIbwFDj9Kv4cU jenkins-deploy-qa` junto a `unk@notesys-w`.
+
+2. **Actualizar `QA_DEPLOY_SSH_KNOWN_HOSTS`** en Infisical (`platform-infra` / `prod`) con las host keys nuevas. Desde `devops-core`, obtenerlas y comparar sus huellas con las que muestra la propia VM (`sudo ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`, y lo mismo para `ecdsa` y `rsa`):
+
+   ```bash
+   ssh-keyscan -t ed25519,ecdsa,rsa 10.11.11.83
+   ```
+
+3. **Probar desde el contenedor `jenkins`**, leyendo ambos secretos desde Infisical con la identidad `jenkins-infra` (sin guardarlos en las credenciales de Jenkins ni imprimirlos), y conectar con:
+
+   ```bash
+   ssh -i <llave> -o IdentitiesOnly=yes -o UserKnownHostsFile=<known_hosts> -o StrictHostKeyChecking=yes -o BatchMode=yes ops@10.11.11.83 "hostname && docker --version"
+   ```
+
+### Verificación en vivo (2026-12-27 03:58 -03)
+
+- La llave pública `jenkins-deploy-qa` quedó autorizada en `/home/ops/.ssh/authorized_keys` de `ops@qa-staging` (`ops:ops`, `600`), junto a `unk@notesys-w`.
+- `QA_DEPLOY_SSH_PRIVATE_KEY` y `QA_DEPLOY_SSH_KNOWN_HOSTS` quedaron guardados en Infisical `platform-infra` / `prod`.
+- Desde dentro del contenedor `jenkins`, leyendo ambos secretos desde Infisical con `jenkins-infra`, el comando del paso 3 terminó con código `0`:
+
+  ```text
+  qa-staging
+  Docker version 29.10.2
+  ```
+
+- Los archivos temporales de la llave en `notesys-w` (`C:\Users\Unk\.ssh\jenkins_deploy_qa_tmp*`) se borraron; la llave pública quedó versionada solo en `bootstrap/jenkins_deploy_qa_id_ed25519.pub`.
