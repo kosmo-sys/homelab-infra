@@ -31,7 +31,8 @@ resource "proxmox_virtual_environment_vm" "dev_agents" {
   }
 
   memory {
-    dedicated = 8192
+    dedicated = 4096
+    floating  = 2048 # ballooning: minimo 2048 MB, maximo 4096 MB
   }
 
   scsi_hardware = "virtio-scsi-single"
