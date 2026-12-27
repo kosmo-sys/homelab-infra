@@ -551,3 +551,43 @@ Huella: `256 SHA256:Q6uAt3pEpuhtyHAWbMo6tpkIRjoTarTtKkeQALI6gMU grok-bot-devops-
 | `qa-staging` | pfSense `10.11.11.1:443` | Bloqueado (timeout/DROP) |
 | `qa-staging` | Prod DMZ `10.50.0.1` | Bloqueado (timeout/DROP) |
 | `dev-agents` (`10.11.11.82`) | SSH `10.11.11.83:22` | Bloqueado (timeout/DROP) |
+---
+
+## 18. Paso obligatorio al crear o recrear `devops-core` e `infisical`: DNS de Tailscale desactivado
+
+**Qué hace:** deja `sudo tailscale set --accept-dns=false` como paso obligatorio después de unir `devops-core` o `infisical` a Tailscale, y también después de recrear cualquiera de las dos VMs.
+
+**Por qué es obligatorio:** con `--accept-dns=true` (el valor por defecto), Tailscale reemplaza `/etc/resolv.conf` por `100.100.100.100`. En esta tailnet, MagicDNS no tiene resolvers upstream, así que ese servidor responde `SERVFAIL` para todo lo que no sea `ts.net` (`github.com`, Docker Hub, los mirrors de GitLab y los webhooks hacia Jenkins). Docker copia esos servidores a `ExtServers` cuando arranca cada contenedor, así que los contenedores siguen fallando aunque el host ya esté corregido, hasta reiniciar Docker.
+
+### Qué pasó y qué se verificó en vivo (2026-12-27 03:46 -03)
+
+- **`infisical`:** `sudo tailscale set --accept-dns=false` bastó. Tailscale restauró solo el symlink `/etc/resolv.conf` → `/run/systemd/resolve/resolv.conf` (`CorpDNS: false`).
+- **`devops-core`:** el mismo comando dejó `CorpDNS: false`, pero **no** restauró `/etc/resolv.conf`. El archivo siguió siendo el generado por Tailscale (`nameserver 100.100.100.100`) y el host siguió sin resolver. En el arranque, `tailscaled` registró `dns: using "openresolv" mode` porque `/usr/sbin/resolvconf` es un enlace a `resolvectl`, y además `resolvconf -i` falló. El respaldo `/etc/resolv.pre-tailscale-backup.conf` seguía apuntando a `/run/systemd/resolve/resolv.conf`. Se restauró a mano:
+
+```bash
+sudo rm -f /etc/resolv.conf
+sudo ln -s /run/systemd/resolve/resolv.conf /etc/resolv.conf
+sudo systemctl restart systemd-resolved
+```
+
+- **Contenedores:** después de corregir el host, `gitlab`, `jenkins`, `grafana`, `plane-api-1` e `infisical-backend` seguían con `# ExtServers: [host(100.100.100.100) host(fd7a:115c:a1e0::53)]` y no resolvían nombres externos. `sudo systemctl restart docker` en cada VM los recreó con `# ExtServers: [host(1.1.1.1) host(9.9.9.9)]`. Todos los contenedores tienen `restart: unless-stopped` y volvieron solos.
+
+### Comprobación obligatoria después del cambio
+
+```bash
+ls -la /etc/resolv.conf    # debe ser symlink a /run/systemd/resolve/resolv.conf
+grep '^nameserver' /etc/resolv.conf   # solo 1.1.1.1 y 9.9.9.9, sin 100.100.100.100
+getent hosts github.com jenkins.kosmosys.work gitlab.kosmosys.work registry-1.docker.io
+sudo docker exec gitlab cat /etc/resolv.conf   # ExtServers debe ser 1.1.1.1 y 9.9.9.9
+```
+
+Si `/etc/resolv.conf` sigue siendo un archivo normal generado por Tailscale, restaurar el symlink como arriba y volver a comprobar. Si los contenedores siguen mostrando `100.100.100.100` en `ExtServers`, reiniciar Docker con `sudo systemctl restart docker` y esperar a que `gitlab` quede `healthy`.
+
+| Comprobación | `devops-core` | `infisical` |
+| --- | --- | --- |
+| `/etc/resolv.conf` | symlink a `/run/systemd/resolve/resolv.conf` | symlink a `/run/systemd/resolve/resolv.conf` |
+| nameservers | `1.1.1.1`, `9.9.9.9` | `1.1.1.1`, `9.9.9.9` |
+| `getent` en el host: `github.com`, `jenkins.kosmosys.work`, `gitlab.kosmosys.work`, `registry-1.docker.io` | OK | OK |
+| Dentro de contenedores | `gitlab` resolvió `github.com` y `jenkins.kosmosys.work`; `jenkins` resolvió `gitlab.kosmosys.work`, `registry-1.docker.io` y `github.com`; `plane-api-1` resolvió `github.com` | `infisical-backend` resolvió `github.com` |
+| `ExtServers` | `gitlab`, `jenkins`, `grafana` y `plane-api-1`: `1.1.1.1` y `9.9.9.9` | `infisical-backend` e `infisical-caddy`: `1.1.1.1` y `9.9.9.9` |
+| Servicios | `gitlab` `healthy`; HTTPS `200` en GitLab, Jenkins, Grafana y Plane; los 19 contenedores arriba | `/api/status` y `/` HTTP `200`; los 4 contenedores arriba, `infisical-db` e `infisical-redis` `healthy` |
