@@ -1,0 +1,391 @@
+---
+# ==============================================================================
+# Bootstrap de Proxmox Backup Server (pbs-gamesys + pbs-prodsys)
+#
+# Qué hace (100% idempotente):
+#   1. Instala Proxmox Backup Server 3.x (repo oficial pbs-no-subscription) sobre
+#      Debian 12 (Plantilla 9000) en ambos servidores.
+#   2. Formatea y monta el disco dedicado scsi1 en /mnt/datastore/apps y crea el
+#      datastore PBS "apps".
+#   3. Configura retención (keep-last 4), verificación y garbage collection semanales
+#      en ambos servidores.
+#   4. En pbs-gamesys: crea los tokens de privilegio mínimo:
+#        - pve-backup@pbs!prodsys (DatastoreBackup sobre /datastore/apps)
+#        - sync@pbs!prodsys       (DatastoreReader sobre /datastore/apps)
+#      Guarda los secretos recién generados en /root/.pbs-bootstrap-tokens.json
+#      (chmod 0600, nunca los imprime en stdout).
+#   5. En pbs-prodsys: configura el remote "pbs-gamesys" y el sync job semanal
+#      "sync-apps-from-gamesys" con --remove-vanished true para espejo exacto.
+#
+# Uso:
+#   cp ansible/inventory/pbs.ini.example ansible/inventory/pbs.ini
+#   ansible-playbook -i ansible/inventory/pbs.ini ansible/playbooks/bootstrap-pbs.yml
+#
+# En re-ejecuciones cuando el token sync@pbs!prodsys ya existía previamente:
+#   ansible-playbook -i ansible/inventory/pbs.ini ansible/playbooks/bootstrap-pbs.yml \
+#     -e pbs_sync_token_secret="<valor desde /root/.pbs-bootstrap-tokens.json o Infisical>"
+# ==============================================================================
+
+- name: "Fase 1 — Instalar PBS, montar disco de datastore y configurar retención en ambos nodos"
+  hosts: pbs
+  become: true
+  gather_facts: true
+
+  vars:
+    pbs_datastore_name: "apps"
+    pbs_datastore_mount: "/mnt/datastore/{{ pbs_datastore_name }}"
+    pbs_data_device_by_id: "/dev/disk/by-id/scsi-0QEMU_QEMU_HARDDISK_drive-scsi1"
+    pbs_data_device_fallback: "/dev/sdb"
+    pbs_keep_last: 4
+    pbs_prune_schedule: "sun 05:00"
+    pbs_verify_schedule: "sun 05:30"
+    pbs_gc_schedule: "sun 06:00"
+
+  tasks:
+    - name: Instalar dependencias base (curl, gnupg, jq, e2fsprogs)
+      ansible.builtin.apt:
+        name:
+          - curl
+          - gnupg
+          - jq
+          - e2fsprogs
+        state: present
+        update_cache: true
+
+    - name: Descargar llave GPG oficial de Proxmox Bookworm
+      ansible.builtin.get_url:
+        url: https://enterprise.proxmox.com/debian/proxmox-release-bookworm.gpg
+        dest: /etc/apt/trusted.gpg.d/proxmox-release-bookworm.gpg
+        mode: "0644"
+
+    - name: Habilitar repositorio pbs-no-subscription (Debian 12 Bookworm)
+      ansible.builtin.copy:
+        dest: /etc/apt/sources.list.d/pbs-no-subscription.list
+        mode: "0644"
+        content: |
+          deb http://download.proxmox.com/debian/pbs bookworm pbs-no-subscription
+
+    - name: Desactivar repositorio enterprise si existe
+      ansible.builtin.file:
+        path: /etc/apt/sources.list.d/pbs-enterprise.list
+        state: absent
+
+    - name: Instalar proxmox-backup-server
+      ansible.builtin.apt:
+        name: proxmox-backup-server
+        state: present
+        update_cache: true
+
+    - name: Habilitar y arrancar servicios de PBS
+      ansible.builtin.systemd:
+        name: "{{ item }}"
+        enabled: true
+        state: started
+      loop:
+        - proxmox-backup.service
+        - proxmox-backup-proxy.service
+
+    - name: Esperar a que PBS escuche en el puerto 8007
+      ansible.builtin.wait_for:
+        host: 127.0.0.1
+        port: 8007
+        timeout: 60
+
+    - name: Verificar si existe el enlace estable de scsi1
+      ansible.builtin.stat:
+        path: "{{ pbs_data_device_by_id }}"
+      register: scsi1_by_id
+
+    - name: Resolver dispositivo de bloque para scsi1
+      ansible.builtin.set_fact:
+        pbs_data_device: "{{ pbs_data_device_by_id if scsi1_by_id.stat.exists else pbs_data_device_fallback }}"
+
+    - name: Comprobar si el dispositivo scsi1 ya tiene sistema de archivos
+      ansible.builtin.command: "blkid -o value -s TYPE {{ pbs_data_device }}"
+      register: scsi1_fstype
+      changed_when: false
+      failed_when: false
+
+    - name: Formatear scsi1 como ext4 si está virgen
+      ansible.builtin.command: "mkfs.ext4 -L pbs-{{ pbs_datastore_name }} {{ pbs_data_device }}"
+      when: scsi1_fstype.rc != 0 or (scsi1_fstype.stdout | trim) == ""
+
+    - name: Obtener UUID de scsi1
+      ansible.builtin.command: "blkid -o value -s UUID {{ pbs_data_device }}"
+      register: scsi1_uuid
+      changed_when: false
+
+    - name: Crear directorio de montaje del datastore
+      ansible.builtin.file:
+        path: "{{ pbs_datastore_mount }}"
+        state: directory
+        owner: backup
+        group: backup
+        mode: "0750"
+
+    - name: Registrar montaje persistente por UUID en /etc/fstab
+      ansible.builtin.lineinfile:
+        path: /etc/fstab
+        regexp: "^UUID={{ scsi1_uuid.stdout | trim }}\\s+"
+        line: "UUID={{ scsi1_uuid.stdout | trim }} {{ pbs_datastore_mount }} ext4 defaults,noatime,nofail 0 2"
+        state: present
+
+    - name: Verificar si {{ pbs_datastore_mount }} ya está montado
+      ansible.builtin.command: "mountpoint -q {{ pbs_datastore_mount }}"
+      register: pbs_mountpoint
+      changed_when: false
+      failed_when: false
+
+    - name: Montar {{ pbs_datastore_mount }}
+      ansible.builtin.command: "mount {{ pbs_datastore_mount }}"
+      when: pbs_mountpoint.rc != 0
+
+    - name: Asegurar permisos backup:backup sobre el directorio montado
+      ansible.builtin.file:
+        path: "{{ pbs_datastore_mount }}"
+        state: directory
+        owner: backup
+        group: backup
+        mode: "0750"
+
+    - name: Listar datastores existentes en PBS
+      ansible.builtin.command: proxmox-backup-manager datastore list --output-format json
+      register: pbs_datastores_raw
+      changed_when: false
+
+    - name: Crear datastore '{{ pbs_datastore_name }}' si no existe
+      ansible.builtin.command: >-
+        proxmox-backup-manager datastore create {{ pbs_datastore_name }} {{ pbs_datastore_mount }}
+      when: pbs_datastore_name not in (pbs_datastores_raw.stdout | from_json | map(attribute='name') | list)
+
+    - name: Configurar calendario de garbage collection del datastore
+      ansible.builtin.command: >-
+        proxmox-backup-manager datastore update {{ pbs_datastore_name }}
+        --gc-schedule "{{ pbs_gc_schedule }}"
+      changed_when: false
+
+    - name: Listar prune jobs existentes
+      ansible.builtin.command: proxmox-backup-manager prune-job list --output-format json
+      register: pbs_prune_jobs_raw
+      changed_when: false
+
+    - name: Crear o actualizar prune job (conservar últimos {{ pbs_keep_last }})
+      ansible.builtin.command: >-
+        proxmox-backup-manager prune-job
+        {{ 'update' if ('prune-' + pbs_datastore_name) in (pbs_prune_jobs_raw.stdout | from_json | map(attribute='id') | list) else 'create' }}
+        prune-{{ pbs_datastore_name }}
+        --store {{ pbs_datastore_name }}
+        --keep-last {{ pbs_keep_last }}
+        --schedule "{{ pbs_prune_schedule }}"
+        --comment "Conservar los ultimos {{ pbs_keep_last }} respaldos por app"
+      changed_when: true
+
+    - name: Listar verify jobs existentes
+      ansible.builtin.command: proxmox-backup-manager verify-job list --output-format json
+      register: pbs_verify_jobs_raw
+      changed_when: false
+
+    - name: Crear o actualizar verify job semanal
+      ansible.builtin.command: >-
+        proxmox-backup-manager verify-job
+        {{ 'update' if ('verify-' + pbs_datastore_name) in (pbs_verify_jobs_raw.stdout | from_json | map(attribute='id') | list) else 'create' }}
+        verify-{{ pbs_datastore_name }}
+        --store {{ pbs_datastore_name }}
+        --schedule "{{ pbs_verify_schedule }}"
+        --ignore-verified true
+        --outdated-after 30
+        --comment "Verificacion semanal de integridad del datastore {{ pbs_datastore_name }}"
+      changed_when: true
+
+    - name: Leer huella SHA-256 del certificado TLS local de PBS
+      ansible.builtin.command: proxmox-backup-manager cert info --output-format json
+      register: pbs_cert_info_raw
+      changed_when: false
+
+    - name: Guardar huella TLS en facts del host
+      ansible.builtin.set_fact:
+        pbs_tls_fingerprint: "{{ (pbs_cert_info_raw.stdout | from_json).fingerprint }}"
+
+    - name: Mostrar huella TLS (dato público necesario para OpenTofu)
+      ansible.builtin.debug:
+        msg: "PBS {{ inventory_hostname }} TLS fingerprint: {{ pbs_tls_fingerprint }}"
+
+- name: "Fase 2 — Configurar usuarios y tokens API en pbs-gamesys"
+  hosts: pbs_primary
+  become: true
+  gather_facts: false
+
+  vars:
+    pbs_datastore_name: "apps"
+    pbs_backup_user: "pve-backup@pbs"
+    pbs_backup_token_name: "prodsys"
+    pbs_sync_user: "sync@pbs"
+    pbs_sync_token_name: "prodsys"
+    pbs_tokens_file: "/root/.pbs-bootstrap-tokens.json"
+
+  tasks:
+    - name: Listar usuarios PBS existentes
+      ansible.builtin.command: proxmox-backup-manager user list --output-format json
+      register: pbs_users_raw
+      changed_when: false
+
+    - name: Crear usuario de respaldo '{{ pbs_backup_user }}' si no existe
+      ansible.builtin.command: >-
+        proxmox-backup-manager user create {{ pbs_backup_user }}
+        --comment "Prodsys PVE vzdump backup writer"
+      when: pbs_backup_user not in (pbs_users_raw.stdout | from_json | map(attribute='userid') | list)
+
+    - name: Crear usuario de sincronización '{{ pbs_sync_user }}' si no existe
+      ansible.builtin.command: >-
+        proxmox-backup-manager user create {{ pbs_sync_user }}
+        --comment "pbs-prodsys pull sync reader"
+      when: pbs_sync_user not in (pbs_users_raw.stdout | from_json | map(attribute='userid') | list)
+
+    - name: Listar tokens del usuario '{{ pbs_backup_user }}'
+      ansible.builtin.command: "proxmox-backup-manager user list-tokens {{ pbs_backup_user }} --output-format json"
+      register: backup_tokens_raw
+      changed_when: false
+
+    - name: Generar token '{{ pbs_backup_user }}!{{ pbs_backup_token_name }}' si no existe
+      ansible.builtin.command: >-
+        proxmox-backup-manager user generate-token {{ pbs_backup_user }} {{ pbs_backup_token_name }}
+        --comment "Prodsys weekly apps backup" --output-format json
+      register: backup_token_created
+      no_log: true
+      when: (pbs_backup_user + '!' + pbs_backup_token_name) not in (backup_tokens_raw.stdout | from_json | map(attribute='tokenid') | list)
+
+    - name: Listar tokens del usuario '{{ pbs_sync_user }}'
+      ansible.builtin.command: "proxmox-backup-manager user list-tokens {{ pbs_sync_user }} --output-format json"
+      register: sync_tokens_raw
+      changed_when: false
+
+    - name: Generar token '{{ pbs_sync_user }}!{{ pbs_sync_token_name }}' si no existe
+      ansible.builtin.command: >-
+        proxmox-backup-manager user generate-token {{ pbs_sync_user }} {{ pbs_sync_token_name }}
+        --comment "pbs-prodsys pull sync" --output-format json
+      register: sync_token_created
+      no_log: true
+      when: (pbs_sync_user + '!' + pbs_sync_token_name) not in (sync_tokens_raw.stdout | from_json | map(attribute='tokenid') | list)
+
+    - name: Asignar ACL DatastoreBackup sobre /datastore/{{ pbs_datastore_name }} al usuario y token de respaldo
+      ansible.builtin.command: >-
+        proxmox-backup-manager acl update /datastore/{{ pbs_datastore_name }} DatastoreBackup --auth-id {{ item }}
+      loop:
+        - "{{ pbs_backup_user }}"
+        - "{{ pbs_backup_user }}!{{ pbs_backup_token_name }}"
+      changed_when: false
+
+    - name: Asignar ACL DatastoreReader sobre /datastore/{{ pbs_datastore_name }} al usuario y token de sincronización
+      ansible.builtin.command: >-
+        proxmox-backup-manager acl update /datastore/{{ pbs_datastore_name }} DatastoreReader --auth-id {{ item }}
+      loop:
+        - "{{ pbs_sync_user }}"
+        - "{{ pbs_sync_user }}!{{ pbs_sync_token_name }}"
+      changed_when: false
+
+    - name: Guardar tokens recién creados en {{ pbs_tokens_file }} (0600, solo root)
+      ansible.builtin.copy:
+        dest: "{{ pbs_tokens_file }}"
+        owner: root
+        group: root
+        mode: "0600"
+        content: "{{ {'pve_backup_token': (backup_token_created.stdout | from_json).value, 'sync_token': (sync_token_created.stdout | from_json).value} | to_nice_json }}
+"
+      no_log: true
+      when:
+        - backup_token_created is changed
+        - sync_token_created is changed
+
+    - name: Exportar secreto del token de sincronización en memoria para Fase 3
+      ansible.builtin.set_fact:
+        pbs_sync_token_effective: >-
+          {{ (sync_token_created.stdout | from_json).value
+             if (sync_token_created is changed)
+             else (pbs_sync_token_secret | default('')) }}
+      no_log: true
+
+    - name: Informar dónde quedaron guardados los tokens nuevos
+      ansible.builtin.debug:
+        msg: >-
+          Tokens PBS generados y guardados en {{ pbs_tokens_file }} (chmod 0600) en {{ inventory_hostname }}.
+          Copia pve_backup_token a Infisical (platform-infra) para el paso 2 de OpenTofu y luego elimina ese archivo si deseas.
+      when: backup_token_created is changed or sync_token_created is changed
+
+- name: "Fase 3 — Configurar remote y pull sync job en pbs-prodsys"
+  hosts: pbs_replica
+  become: true
+  gather_facts: false
+
+  vars:
+    pbs_datastore_name: "apps"
+    pbs_primary_host_name: "{{ groups['pbs_primary'][0] }}"
+    pbs_primary_lan_ip: "10.11.11.84"
+    pbs_remote_name: "pbs-gamesys"
+    pbs_sync_auth_id: "sync@pbs!prodsys"
+    pbs_sync_job_id: "sync-apps-from-gamesys"
+    pbs_sync_schedule: "sun 04:30"
+    pbs_run_initial_sync: false
+
+  tasks:
+    - name: Recuperar huella TLS y token de sincronización desde pbs-gamesys
+      ansible.builtin.set_fact:
+        pbs_primary_fingerprint: "{{ hostvars[pbs_primary_host_name]['pbs_tls_fingerprint'] }}"
+        pbs_sync_password: "{{ hostvars[pbs_primary_host_name]['pbs_sync_token_effective'] | default(pbs_sync_token_secret | default('')) }}"
+      no_log: true
+
+    - name: Listar remotes existentes en pbs-prodsys
+      ansible.builtin.command: proxmox-backup-manager remote list --output-format json
+      register: pbs_remotes_raw
+      changed_when: false
+
+    - name: Crear remote '{{ pbs_remote_name }}' si no existe
+      ansible.builtin.command: >-
+        proxmox-backup-manager remote create {{ pbs_remote_name }}
+        --host {{ pbs_primary_lan_ip }}
+        --auth-id "{{ pbs_sync_auth_id }}"
+        --password "{{ pbs_sync_password }}"
+        --fingerprint "{{ pbs_primary_fingerprint }}"
+        --comment "PBS primario en Gamesys"
+      no_log: true
+      when:
+        - pbs_remote_name not in (pbs_remotes_raw.stdout | from_json | map(attribute='name') | list)
+        - (pbs_sync_password | trim) != ""
+
+    - name: Actualizar huella TLS y host del remote '{{ pbs_remote_name }}' si ya existe
+      ansible.builtin.command: >-
+        proxmox-backup-manager remote update {{ pbs_remote_name }}
+        --host {{ pbs_primary_lan_ip }}
+        --auth-id "{{ pbs_sync_auth_id }}"
+        --fingerprint "{{ pbs_primary_fingerprint }}"
+      when: pbs_remote_name in (pbs_remotes_raw.stdout | from_json | map(attribute='name') | list)
+
+    - name: Fallar con aviso claro si falta pbs_sync_token_secret para crear el remote
+      ansible.builtin.fail:
+        msg: >-
+          El remote '{{ pbs_remote_name }}' aún no existe y el token sync@pbs!prodsys ya había sido
+          generado anteriormente. Pasa -e pbs_sync_token_secret=<token> al ejecutar este playbook.
+      when:
+        - pbs_remote_name not in (pbs_remotes_raw.stdout | from_json | map(attribute='name') | list)
+        - (pbs_sync_password | trim) == ""
+
+    - name: Listar sync jobs existentes en pbs-prodsys
+      ansible.builtin.command: proxmox-backup-manager sync-job list --output-format json
+      register: pbs_sync_jobs_raw
+      changed_when: false
+
+    - name: Crear o actualizar pull sync job '{{ pbs_sync_job_id }}'
+      ansible.builtin.command: >-
+        proxmox-backup-manager sync-job
+        {{ 'update' if pbs_sync_job_id in (pbs_sync_jobs_raw.stdout | from_json | map(attribute='id') | list) else 'create' }}
+        {{ pbs_sync_job_id }}
+        --store {{ pbs_datastore_name }}
+        --remote {{ pbs_remote_name }}
+        --remote-store {{ pbs_datastore_name }}
+        --schedule "{{ pbs_sync_schedule }}"
+        --remove-vanished true
+        --comment "Espejo semanal del datastore {{ pbs_datastore_name }} desde pbs-gamesys"
+      changed_when: true
+
+    - name: Ejecutar sincronización inicial opcional si se solicitó (-e pbs_run_initial_sync=true)
+      ansible.builtin.command: "proxmox-backup-manager sync-job run {{ pbs_sync_job_id }}"
+      when: pbs_run_initial_sync | bool

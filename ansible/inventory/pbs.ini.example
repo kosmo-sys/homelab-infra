@@ -1,0 +1,17 @@
+# Inventario de ejemplo para ansible/playbooks/bootstrap-pbs.yml
+# Copiar a ansible/inventory/pbs.ini (ignorado por Git) y reemplazar las IPs
+# por las IPs de Tailscale asignadas a pbs-gamesys y pbs-prodsys.
+
+[pbs_primary]
+pbs-gamesys ansible_host=100.x.y.1 ansible_user=ops
+
+[pbs_replica]
+pbs-prodsys ansible_host=100.x.y.2 ansible_user=ops
+
+[pbs:children]
+pbs_primary
+pbs_replica
+
+[pbs:vars]
+ansible_python_interpreter=/usr/bin/python3
+pbs_primary_lan_ip=10.11.11.84
