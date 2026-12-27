@@ -108,7 +108,8 @@ services:
     networks:
       - devops
 
-volumes:  gitlab_config:
+volumes:
+  gitlab_config:
   gitlab_logs:
   gitlab_data:
   jenkins_home:
