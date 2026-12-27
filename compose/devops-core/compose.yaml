@@ -98,8 +98,17 @@ services:
     networks:
       - devops
 
-volumes:
-  gitlab_config:
+  notify-router:
+    image: devops-core-notify-router:latest
+    build:
+      context: ./notify-router
+    container_name: notify-router
+    restart: unless-stopped
+    env_file: .env.notify-router
+    networks:
+      - devops
+
+volumes:  gitlab_config:
   gitlab_logs:
   gitlab_data:
   jenkins_home:
