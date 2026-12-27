@@ -33,6 +33,13 @@ Infraestructura como código (OpenTofu, Docker Compose, scripts de bootstrap) de
 | **Job `homelab-infra-deploy` + Webhook automático** | Plugins **Generic Webhook Trigger** y **Lockable Resources** instalados. GitLab permite únicamente `jenkins.kosmosys.work, 100.83.196.69` en *Outbound requests* y dispara `tofu plan` automático en cada push a `master` con gate humano antes de `tofu apply`. |
 | **Prod DMZ `VLAN 50` (`10.50.0.0/24`) en pfSense** | Red aislada en `igc1.50` (`10.50.0.1/24`) para futuras VMs de Producción. Permite solo Internet + 3 puertos internos (`10.11.11.80:8080` Infisical, `10.11.11.81:3100` Loki, `10.11.11.81:5050` GitLab Registry) y bloquea `10.0.0.0/8`. Verificado desde `Prodsys` (`0% loss`, `0.18 ms`). |
 | **`notify-router` (alertas Telegram)** ([`compose/devops-core/notify-router/`](./compose/devops-core/notify-router/)) | Micro-contenedor interno (`http://notify-router:8085`, red `devops`, sin puertos expuestos) que enruta `/webhook/jenkins`, `/webhook/grafana` y `/webhook/plane` hacia Telegram. Secretos en Infisical (`platform-notifications`, leído en memoria por Jenkins vía `infisicalProjects`). |
+| **Alertas Grafana -> Telegram** | Contact point `Telegram (notify-router)` configurado como política por defecto en Grafana (`http://notify-router:8085/webhook/grafana`) y verificado en vivo en móvil. |
+
+### Fase 2 — dev-agents y CLI devtools (En progreso)
+
+| Componente | Estado | Referencia |
+| --- | --- | --- |
+| VM dev-agents (Gamesys, VMID 182, 10.11.11.82, firewall anti-cheat) | En despliegue vía Jenkins | [ootstrap/dev-agents.tf](./bootstrap/dev-agents.tf) |
 
 ## Regla de secretos
 
