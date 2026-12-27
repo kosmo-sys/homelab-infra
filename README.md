@@ -32,6 +32,7 @@ Infraestructura como código (OpenTofu, Docker Compose, scripts de bootstrap) de
 | **Pipelines centralizados (`homelab/homelab-pipelines`)** | Registrado en Jenkins como *Global Trusted Pipeline Library* (`gitlab-homelab-read`). Este repo (`homelab-infra`) no tiene `Jenkinsfile` (anti-cheat y cero duplicación). |
 | **Job `homelab-infra-deploy` + Webhook automático** | Plugins **Generic Webhook Trigger** y **Lockable Resources** instalados. GitLab permite únicamente `jenkins.kosmosys.work, 100.83.196.69` en *Outbound requests* y dispara `tofu plan` automático en cada push a `master` con gate humano antes de `tofu apply`. |
 | **Prod DMZ `VLAN 50` (`10.50.0.0/24`) en pfSense** | Red aislada en `igc1.50` (`10.50.0.1/24`) para futuras VMs de Producción. Permite solo Internet + 3 puertos internos (`10.11.11.80:8080` Infisical, `10.11.11.81:3100` Loki, `10.11.11.81:5050` GitLab Registry) y bloquea `10.0.0.0/8`. Verificado desde `Prodsys` (`0% loss`, `0.18 ms`). |
+| **`notify-router` (alertas Telegram)** ([`compose/devops-core/notify-router/`](./compose/devops-core/notify-router/)) | Micro-contenedor interno (`http://notify-router:8085`, red `devops`, sin puertos expuestos) que enruta `/webhook/jenkins`, `/webhook/grafana` y `/webhook/plane` hacia Telegram. Secretos en Infisical (`platform-notifications`, leído en memoria por Jenkins vía `infisicalProjects`). |
 
 ## Regla de secretos
 
