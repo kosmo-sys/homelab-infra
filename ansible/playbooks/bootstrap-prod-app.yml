@@ -70,65 +70,39 @@
           - infisical_client_secret is defined and (infisical_client_secret | length > 0)
         fail_msg: "Missing required bootstrap variables for prod-{{ project_slug | default('unknown') }}"
 
-    - name: Install required base packages (disk resize utils, curl, jq, age)
-      ansible.builtin.apt:
-        name:
-          - ca-certificates
-          - curl
-          - gnupg
-          - cloud-guest-utils
-          - e2fsprogs
-          - parted
-          - jq
-          - age
-          - fail2ban
-        state: present
-        update_cache: true
-
-    # --- Ensure cloudflared is installed (started on first boot via Proxmox QEMU Guest Agent API) ---
-    - name: Check if cloudflared is already installed
-      ansible.builtin.command: which cloudflared
-      register: cloudflared_bin
-      failed_when: false
+    # Prod VMs no tienen internet general: todo lo necesario debe venir en la plantilla 9000.
+    - name: Verify template-baked bootstrap binaries are present and executable
+      ansible.builtin.command: "test -x {{ item }}"
+      loop:
+        - /usr/bin/cloudflared
+        - /usr/bin/infisical
+        - /usr/bin/age
+        - /usr/sbin/parted
+        - /usr/sbin/mkfs.ext4
+        - /usr/sbin/e2fsck
+        - /usr/bin/growpart
+        - /usr/bin/jq
+        - /usr/bin/python3
+        - /usr/bin/sudo
       changed_when: false
 
-    - name: Install cloudflared from official Cloudflare apt repository
+    - name: Verify template-baked packages are installed
       ansible.builtin.shell: |
-        set -euo pipefail
-        install -m 0755 -d /usr/share/keyrings
-        curl -fsSL https://pkg.cloudflare.com/cloudflare-main.gpg -o /usr/share/keyrings/cloudflare-main.gpg
-        echo "deb [signed-by=/usr/share/keyrings/cloudflare-main.gpg] https://pkg.cloudflare.com/cloudflared bookworm main" > /etc/apt/sources.list.d/cloudflared.list
-        apt-get update
-        apt-get install -y cloudflared
+        set -eu
+        for pkg in \
+          qemu-guest-agent fail2ban cloud-guest-utils ca-certificates curl gnupg \
+          jq e2fsprogs parted age sudo python3 \
+          docker-ce docker-ce-cli containerd.io docker-compose-plugin alloy
+        do
+          status="$(dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null || true)"
+          if [ "$status" != "install ok installed" ]; then
+            echo "Paquete no instalado en plantilla 9000: $pkg (estado: ${status:-ausente})" >&2
+            exit 1
+          fi
+        done
       args:
         executable: /bin/bash
-      when: cloudflared_bin.rc != 0
-
-    # --- Install Infisical CLI / Agent from official GitHub Release .deb with SHA-256 verification ---
-    # (artifacts-cli.infisical.com apt repo returned 403; mirrors Dockerfile.jenkins convention)
-    - name: Check if infisical CLI is already installed
-      ansible.builtin.command: which infisical
-      register: infisical_bin
-      failed_when: false
       changed_when: false
-
-    - name: Install infisical CLI (.deb from GitHub Releases with SHA-256 verification)
-      ansible.builtin.shell: |
-        set -euo pipefail
-        test "$(dpkg --print-architecture)" = "amd64"
-        ver="$(curl -fsSL https://api.github.com/repos/Infisical/cli/releases/latest | jq -r .tag_name)"
-        ver="${ver#v}"
-        tmpdir="$(mktemp -d)"
-        trap 'rm -rf "$tmpdir"' EXIT
-        cd "$tmpdir"
-        curl -fsSL -o infisical.deb "https://github.com/Infisical/cli/releases/download/v${ver}/infisical_${ver}_linux_amd64.deb"
-        curl -fsSL -o checksums.txt "https://github.com/Infisical/cli/releases/download/v${ver}/checksums.txt"
-        expected="$(awk -v f="infisical_${ver}_linux_amd64.deb" '$2 == f { print $1 }' checksums.txt)"
-        echo "${expected}  infisical.deb" | sha256sum -c -
-        apt-get install -y "${tmpdir}/infisical.deb"
-      args:
-        executable: /bin/bash
-      when: infisical_bin.rc != 0
 
     - name: Ensure ops user exists with docker group membership
       ansible.builtin.user:
