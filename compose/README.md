@@ -119,7 +119,28 @@ curl.exe -sI https://plane.kosmosys.work
 
 **Qué corre:** contenedor ligero (`devops-core-notify-router`, `python:3.12-alpine`, usuario no-root `10001`) dentro de `/opt/devops-core` en la red interna `devops` (`http://notify-router:8085`, **sin puertos expuestos al host ni a internet**).
 
-**Para qué sirve:** recibe webhooks internos de **Jenkins** (`/webhook/jenkins`), **Grafana** (`/webhook/grafana`) y **Plane** (`/webhook/plane`), valida el header `X-Webhook-Token` (o query `?token=...`) contra `WEBHOOK_SHARED_SECRET`, y reenvía una notificación formateada a Telegram con enlaces directos a tus servicios Tailscale.
+**Para qué sirve:** recibe webhooks internos de **Jenkins** (`/webhook/jenkins`), **Grafana** (`/webhook/grafana`), **Plane** (`/webhook/plane`) y pruebas (`/webhook/test`), valida el header `X-Webhook-Token` (o query `?token=...`) contra `WEBHOOK_SHARED_SECRET`, formatea la notificación y la encola de forma durable para Telegram con enlaces directos a tus servicios Tailscale.
+
+### Cola durable y reintentos
+
+- Los handlers `/webhook/*` validan autenticación/JSON, renderizan y truncan el mensaje HTML de Telegram, y lo escriben en disco antes de responder. La respuesta es asíncrona: HTTP `200` con `{"ok": true, "route": "/webhook/<ruta>", "queued": true, "id": "<id>"}` (compatible con Jenkins/Grafana). Si la escritura falla o la cola está llena, responde `503` con JSON de error y no descarta el mensaje silenciosamente.
+- Cada mensaje pendiente es un archivo JSON (`id`, `created_at`, `route`, `text`, `attempts`, `next_attempt_at`, `last_error`) en `/var/lib/notify-router/queue`, dentro del volumen persistente `notify_router_state` montado en `/var/lib/notify-router`. Se crea atómicamente (`tmp` + `fsync` + `os.replace`) con modo `0600`, y el directorio con modo `0700`. El nombre ordena FIFO.
+- Un único worker daemon arranca antes de `serve_forever()`, recarga los pendientes al iniciar y procesa en orden FIFO. En éxito borra el archivo y registra `last_success_at`; ante cualquier fallo de envío (red/TLS/DNS/timeout/5xx/429/4xx) conserva el mensaje y reintenta indefinidamente, sin dead-letter ni descarte. El backoff es exponencial (`5s` inicial, duplicando, tope `300s`), y un `429` de Telegram respeta `parameters.retry_after` (al menos esos segundos). `attempts`, `next_attempt_at` y `last_error` se persisten antes de dormir.
+- La entrega es **at-least-once**: si el contenedor cae entre el éxito de Telegram y el borrado del archivo de cola, ese mensaje puede reenviarse una vez tras reiniciar.
+- Un archivo de cola malformado o ilegible se registra en logs y se mueve a `/var/lib/notify-router/queue/corrupt/` sin tumbar al worker.
+- La cola está acotada (`NOTIFY_QUEUE_MAX`, por defecto `1000`) y los logs evitan imprimir tokens/chat IDs/secretos y el cuerpo de los mensajes.
+
+**Variables de entorno opcionales:**
+
+| Variable | Default | Uso |
+| --- | --- | --- |
+| `NOTIFY_QUEUE_DIR` | `/var/lib/notify-router/queue` | Directorio de la cola (tests o override) |
+| `NOTIFY_QUEUE_MAX` | `1000` | Máximo de mensajes pendientes; al llenarse, los webhooks responden `503` |
+| `NOTIFY_RETRY_INITIAL_SECONDS` | `5` | Espera inicial del backoff exponencial |
+| `NOTIFY_RETRY_MAX_SECONDS` | `300` | Tope del backoff |
+| `TELEGRAM_API_BASE_URL` | `https://api.telegram.org` | Base de la API de Telegram (tests/servidor falso) |
+
+`GET /health` mantiene `status: "ok"` y agrega `queue_depth`, `queue_oldest_age_seconds`, `last_success_at` (epoch seconds o `null`), `last_error` (redactado o `null`) y `worker_alive`. Nunca incluye secretos.
 
 **Secretos (fuente de verdad en Infisical):**
 - Proyecto **`platform-notifications`** (`2865228d-f2a2-4261-b6e7-cbce50edaeae`, entorno `prod`) con:
@@ -141,7 +162,7 @@ En `devops-core` (`ssh ops@100.83.196.69`):
 ```bash
 cd /opt/devops-core
 docker compose up -d --build notify-router
-# Prueba directa de push a Telegram (devuelve {"ok": true, "route": "/webhook/test"}):
+# Prueba directa: autentica y encola (no espera al envío a Telegram; devuelve queued=true e id):
 docker exec -i notify-router python3 - <<'PY'
 import os, urllib.request
 req = urllib.request.Request(
@@ -152,6 +173,32 @@ req = urllib.request.Request(
 print(urllib.request.urlopen(req, timeout=10).read().decode())
 PY
 ```
+
+### Verificación manual después del despliegue
+
+```bash
+# 1. Salud y estado de cola/worker (sin secretos):
+docker exec notify-router python3 - <<'PY'
+import urllib.request
+print(urllib.request.urlopen("http://127.0.0.1:8085/health", timeout=5).read().decode())
+PY
+
+# 2. Ver la cola persistente y logs de arranque/entrega:
+docker exec notify-router ls -la /var/lib/notify-router/queue
+docker logs --tail 50 notify-router
+
+# 3. Reiniciar el contenedor y confirmar que los pendientes siguen en /health
+#    (queue_depth no se pierde y el log muestra "worker started pending=N"):
+docker restart notify-router
+docker exec notify-router python3 -c 'import urllib.request; print(urllib.request.urlopen("http://127.0.0.1:8085/health", timeout=5).read().decode())'
+```
+
+- **Verificación controlada sin Telegram real:** desde el repo local, correr los tests unitarios (usan directorios temporales, sender falso y un servidor HTTP falso local; no requieren red ni credenciales reales):
+  ```bash
+  python3 -m py_compile compose/devops-core/notify-router/app.py compose/devops-core/notify-router/test_app.py
+  python3 -m unittest discover -s compose/devops-core/notify-router -p "test_*.py" -v
+  ```
+- **Prueba real opcional:** el `POST /webhook/test` de arriba encola un mensaje real a Telegram; revisar `queue_depth` en `/health` y el log `delivered id=...`. Para probar reintentos manualmente sin Telegram real, usar `TELEGRAM_API_BASE_URL` apuntando a un servidor falso local en una ejecución de pruebas/desarrollo de `app.py` con `NOTIFY_QUEUE_DIR` temporal.
 
 ### Integraciones verificadas en vivo
 
