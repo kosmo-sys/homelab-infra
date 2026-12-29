@@ -32,7 +32,17 @@ resource "proxmox_virtual_environment_firewall_rules" "prod_isolated" {
   vm_id      = proxmox_virtual_environment_vm.prod_app.vm_id
   depends_on = [proxmox_virtual_environment_firewall_options.prod_isolated]
 
-  # 1. Pinpoint ALLOW: Infisical API on Prodsys (TCP 8080)
+  # 1. Pinpoint ALLOW: gateway ICMP (reachability/diagnostic checks)
+  rule {
+    type    = "out"
+    action  = "ACCEPT"
+    proto   = "icmp"
+    dest    = "${var.vm_gateway}/32"
+    comment = "ALLOW gateway ICMP diagnostics"
+    enabled = true
+  }
+
+  # 2. Pinpoint ALLOW: Infisical API on Prodsys (TCP 8080)
   rule {
     type    = "out"
     action  = "ACCEPT"
