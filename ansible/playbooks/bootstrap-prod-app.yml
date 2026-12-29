@@ -149,11 +149,17 @@
         fi
         if ! blkid -o value -s TYPE "$PART" | grep -qx ext4; then
           mkfs.ext4 -F -L app-data "$PART"
+          udevadm settle || sleep 2
         fi
         blkid -o value -s UUID "$PART"
       args:
         executable: /bin/bash
       register: scsi1_uuid
+
+    - name: Wait for scsi1 UUID symlink in /dev/disk/by-uuid
+      ansible.builtin.wait_for:
+        path: "/dev/disk/by-uuid/{{ scsi1_uuid.stdout | trim }}"
+        timeout: 30
 
     - name: Ensure /var/lib/app-data mountpoint exists
       ansible.builtin.file:
@@ -171,7 +177,7 @@
         state: present
 
     - name: Mount /var/lib/app-data
-      ansible.builtin.command: "mount {{ app_data_dir }}"
+      ansible.builtin.command: "mount -t ext4 -o defaults,noatime /dev/disk/by-uuid/{{ scsi1_uuid.stdout | trim }} {{ app_data_dir }}"
       register: mount_res
       failed_when: mount_res.rc != 0 and ('already mounted' not in (mount_res.stderr | default('')))
       changed_when: mount_res.rc == 0
