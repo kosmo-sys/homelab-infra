@@ -11,7 +11,21 @@
 #   OUT: DROP ALL RFC1918 & link-local (blocks lateral movement across VLAN 50 and into LAN / Proxmox)
 #   OUT: ACCEPT remaining public egress (DNS 1.1.1.1/9.9.9.9, Cloudflare Tunnel 7844/443, OS patches)
 
+resource "proxmox_virtual_environment_firewall_ipset" "prod_ipfilter" {
+  node_name = var.node
+  vm_id     = proxmox_virtual_environment_vm.prod_app.vm_id
+  name      = "ipfilter-net0"
+  comment   = "Allow only prod VM IPv4 on net0"
+
+  cidr {
+    name    = "${local.vm_ip_only}/32"
+    comment = "Prod VM IPv4"
+  }
+}
+
 resource "proxmox_virtual_environment_firewall_options" "prod_isolated" {
+  depends_on = [proxmox_virtual_environment_firewall_ipset.prod_ipfilter]
+
   node_name = var.node
   vm_id     = proxmox_virtual_environment_vm.prod_app.vm_id
 
