@@ -23,7 +23,7 @@ templates:
   - source-path: "/etc/infisical/templates/app-secrets.tmpl"
     destination-path: "/run/app/.env.runtime"
     config:
-      polling-interval: "30s"
+      polling-interval: "60s"
       execute:
         command: "/usr/local/sbin/homelab-reload-app.sh"
         timeout: 60
