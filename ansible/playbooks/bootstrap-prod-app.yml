@@ -148,7 +148,7 @@
           udevadm settle || sleep 2
         fi
         if ! blkid -o value -s TYPE "$PART" | grep -qx ext4; then
-          mkfs.ext4 -F -L app-data "$PART"
+          mkfs.ext4 -F -L app-data "$PART" >&2
           udevadm settle || sleep 2
         fi
         blkid -o value -s UUID "$PART"
