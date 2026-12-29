@@ -396,8 +396,13 @@
         validate: "/usr/sbin/sshd -t -f %s"
       notify: Reload sshd
 
+    # Flush all pending service restarts before cutting the tunnel over so no handler
+    # reconnects over SSH after cloudflared begins its restart.
+    - name: Apply pending service handlers before cloudflared cutover
+      ansible.builtin.meta: flush_handlers
+
     # --- Switch cloudflared from first-boot file token to tmpfs (/run/cloudflared/token.env) ---
-    # Done LAST and restarted with a 3-second systemd-run delay so this SSH-over-cloudflared
+    # Done LAST and restarted with a 10-second systemd-run delay so this SSH-over-cloudflared
     # Ansible session exits cleanly before cloudflared reconnects and deletes bootstrap-token.env.
     - name: Install production cloudflared systemd service unit (reads token from tmpfs)
       ansible.builtin.template:
@@ -420,7 +425,7 @@
 
     - name: Schedule safe delayed cloudflared restart and removal of bootstrap-token.env
       ansible.builtin.command: >-
-        systemd-run --on-active=3s --unit=homelab-cloudflared-cutover
+        systemd-run --on-active=10s --unit=homelab-cloudflared-cutover
         /bin/sh -c 'systemctl restart cloudflared && rm -f /etc/cloudflared/bootstrap-token.env'
       when: cloudflared_unit.changed or bootstrap_token_stat.stat.exists
 
