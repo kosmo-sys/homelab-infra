@@ -305,6 +305,29 @@ Así `jenkins-docker` llega al puerto publicado del host, que ahora atiende `dev
 - `https://gitlab.kosmosys.work/users/sign_in` respondió `200` después del cambio.
 - `docker login` con `GITLAB_REGISTRY_USER` / `GITLAB_REGISTRY_TOKEN` **no** se probó en esta verificación.
 
+### URL externa HTTPS del registry para uploads (2026-12-30)
+
+**Problema:** el compose todavía declaraba `registry_external_url 'http://10.11.11.81:5050'`. Con eso, el nginx interno del registry generaba `X-Forwarded-Proto http` y el `Location` de `POST /v2/.../blobs/uploads/` apuntaba a `http://`. Docker hacía el `POST` inicial por HTTPS a Caddy, pero luego intentaba el `PATCH/PUT` del blob en HTTP plano contra el puerto `5050` (donde Caddy espera TLS); Caddy cerraba la conexión y el push fallaba con `EOF` / `use of closed network connection`. El registry no recibía nunca el upload del blob.
+
+**Cambio en Git:** [`devops-core/compose.yaml`](./devops-core/compose.yaml) ahora configura:
+
+```ruby
+registry_external_url 'https://gitlab.kosmosys.work:5050'
+registry_nginx['listen_port'] = 5050
+registry_nginx['listen_https'] = false
+```
+
+`registry_external_url` HTTPS hace que GitLab anuncie las subidas como `https://gitlab.kosmosys.work:5050`; `registry_nginx['listen_https'] = false` mantiene el nginx interno del registry en HTTP en el puerto `5050` para que Caddy siga siendo quien termina TLS y pueda hablarle por `gitlab:5050`.
+
+**Despliegue manual (por ahora):**
+
+```bash
+scp compose/devops-core/compose.yaml ops@100.83.196.69:/opt/devops-core/compose.yaml
+ssh ops@100.83.196.69 "cd /opt/devops-core && docker compose up -d gitlab"
+```
+
+Al recrearse `gitlab`, su entrypoint aplica `GITLAB_OMNIBUS_CONFIG` y regenera la configuración del registry. Verificar después que `/var/opt/gitlab/nginx/conf/service_conf/gitlab-registry.conf` tenga `listen *:5050;` sin `ssl`, `server_name gitlab.kosmosys.work;` y `X-Forwarded-Proto https`, y reintentar `deploy-qa` hasta que el push complete y genere el digest.
+
 ---
 
 ## 7. Parche de paginas en la API de Plane y versiones fijadas (verificado en vivo, 2026-12-27 14:43 -03)
