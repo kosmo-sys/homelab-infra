@@ -4,7 +4,7 @@ RUN adduser -D -H -u 10001 notify \
     && chown notify:notify /var/lib/notify-router \
     && chmod 700 /var/lib/notify-router
 WORKDIR /app
-COPY app.py /app/app.py
+COPY app.py notify_secrets.py interaction_store.py /app/
 USER notify
 EXPOSE 8085
 CMD ["python3", "/app/app.py"]

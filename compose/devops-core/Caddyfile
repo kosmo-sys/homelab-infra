@@ -33,6 +33,16 @@ plane.kosmosys.work {
   handle /_ro/* {
     respond "Forbidden" 403
   }
+  @notify_api {
+    path /notify-api/*
+    remote_ip 10.11.11.82
+  }
+  handle @notify_api {
+    reverse_proxy notify-router:8085
+  }
+  handle /notify-api/* {
+    respond "Forbidden" 403
+  }
   handle {
     reverse_proxy plane-proxy:80
   }

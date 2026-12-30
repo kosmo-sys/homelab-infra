@@ -1,15 +1,20 @@
 #!/usr/bin/env python3
+import base64
 import json
 import os
 import stat
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
+import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import app
+import notify_client
+import notify_secrets
 
 
 class QuietHandler(app.Handler):
@@ -24,23 +29,110 @@ class FakeTelegramHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         length = int(self.headers.get("Content-Length", "0"))
         raw = self.rfile.read(length)
-        self.server.received.append((self.path, json.loads(raw.decode("utf-8"))))
+        payload = json.loads(raw.decode("utf-8")) if raw else {}
+        self.server.received.append((self.path, payload))
         if self.server.mode == "429":
-            payload = {
+            body = json.dumps({
                 "ok": False,
                 "error_code": 429,
                 "description": "Too Many Requests",
                 "parameters": {"retry_after": 17},
-            }
-            body = json.dumps(payload).encode("utf-8")
+            }).encode("utf-8")
             self.send_response(429)
         else:
-            body = json.dumps({"ok": True, "result": {}}).encode("utf-8")
+            body = json.dumps({
+                "ok": True,
+                "result": {"message_id": 555},
+            }).encode("utf-8")
             self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+
+
+class FakeInfisicalHandler(BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        pass
+
+    def _send_json(self, status, payload):
+        body = json.dumps(payload).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        raw = self.rfile.read(length) if length else b""
+        self.server.requests.append({
+            "method": "POST",
+            "path": self.path,
+            "body": json.loads(raw.decode("utf-8")) if raw else {},
+        })
+        if self.path == "/api/v1/auth/universal-auth/login":
+            self._send_json(200, {"accessToken": "infisical-access-token", "expiresIn": 3600})
+        else:
+            self._send_json(404, {"error": "not found"})
+
+    def do_GET(self):
+        self.server.requests.append({
+            "method": "GET",
+            "path": self.path,
+            "auth": self.headers.get("Authorization"),
+        })
+        if self.path.startswith("/api/v3/secrets/raw"):
+            self._send_json(200, {"secrets": self.server.secrets})
+        else:
+            self._send_json(404, {"error": "not found"})
+
+
+class FakeJenkinsHandler(BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        pass
+
+    def _send_json(self, status, payload):
+        body = json.dumps(payload).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        self.server.requests.append({
+            "method": "GET",
+            "path": self.path,
+            "auth": self.headers.get("Authorization"),
+            "crumb": self.headers.get("Jenkins-Crumb"),
+        })
+        if self.path == "/crumbIssuer/api/json":
+            self._send_json(200, {
+                "crumbRequestField": "Jenkins-Crumb",
+                "crumb": "crumb-123",
+            })
+        else:
+            self._send_json(404, {"error": "not found"})
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        body = self.rfile.read(length) if length else b""
+        self.server.requests.append({
+            "method": "POST",
+            "path": self.path,
+            "auth": self.headers.get("Authorization"),
+            "crumb": self.headers.get("Jenkins-Crumb"),
+            "body": body.decode("utf-8", errors="replace"),
+        })
+        if self.server.mode == "403":
+            self._send_json(403, {"error": "forbidden"})
+        elif self.server.mode == "404":
+            self._send_json(404, {"error": "missing"})
+        else:
+            self.send_response(200)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
 
 
 class NotifyRouterTests(unittest.TestCase):
@@ -49,6 +141,23 @@ class NotifyRouterTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.queue_dir = os.path.join(self.tmp.name, "queue")
         self.queue = app.MessageQueue(self.queue_dir, max_messages=1000)
+        self.actions_dir = os.path.join(self.tmp.name, "actions")
+        self.actions = app.ActionStore(self.actions_dir)
+        self.interactions_db = os.path.join(self.tmp.name, "interactions.db")
+        self.interactions = app.InteractionStore(self.interactions_db)
+        self.addCleanup(self.interactions.close)
+        self.offset_path = os.path.join(self.tmp.name, "telegram_offset")
+        self.secret = "test-webhook-shared-secret"
+        self.bot_token = "test-bot-token-secret"
+        self.chat_id = "test-chat-id-secret"
+        self.allowed_user_id = "111"
+        self.secrets = app.SecretManager(fetch=lambda: {})
+        self.secrets.update({
+            "TELEGRAM_BOT_TOKEN": self.bot_token,
+            "TELEGRAM_CHAT_ID": self.chat_id,
+            "TELEGRAM_WEBHOOK_SHARED_SECRET": self.secret,
+            "TELEGRAM_ALLOWED_USER_IDS": self.allowed_user_id,
+        })
         self.sent = []
         self.worker = app.RetryWorker(
             self.queue,
@@ -56,17 +165,27 @@ class NotifyRouterTests(unittest.TestCase):
             clock=lambda: 1000.0,
             initial_delay=5,
             max_delay=300,
+            actions=self.actions,
+            interactions=self.interactions,
         )
-        self.secret = "test-webhook-shared-secret"
-        self.bot_token = "test-bot-token-secret"
-        self.chat_id = "test-chat-id-secret"
+        self.poller = app.CallbackPoller(
+            self.actions,
+            api_call=lambda method, payload, timeout=10: [],
+            allowed_ids_provider=lambda: {self.allowed_user_id},
+            clock=lambda: 1000.0,
+            offset_path=self.offset_path,
+            interactions=self.interactions,
+        )
 
         names = (
-            "SHARED_SECRET",
-            "BOT_TOKEN",
-            "CHAT_ID",
             "QUEUE",
             "WORKER",
+            "SECRETS",
+            "ACTIONS",
+            "INTERACTIONS",
+            "POLLER",
+            "JENKINS_INTERNAL_URL",
+            "ALLOWED_URL_HOSTS",
             "PLANE_WORKSPACE",
             "PLANE_KEY_PATH",
             "PLANE_API_KEY",
@@ -75,11 +194,14 @@ class NotifyRouterTests(unittest.TestCase):
         self._saved = {name: getattr(app, name) for name in names}
         self.addCleanup(self._restore_globals)
 
-        app.SHARED_SECRET = self.secret
-        app.BOT_TOKEN = self.bot_token
-        app.CHAT_ID = self.chat_id
         app.QUEUE = self.queue
         app.WORKER = self.worker
+        app.SECRETS = self.secrets
+        app.ACTIONS = self.actions
+        app.INTERACTIONS = self.interactions
+        app.POLLER = self.poller
+        app.JENKINS_INTERNAL_URL = "http://127.0.0.1:1"
+        app.ALLOWED_URL_HOSTS = ("jenkins.kosmosys.work", "grafana.kosmosys.work", "plane.kosmosys.work")
         app.PLANE_WORKSPACE = "homelab"
         app.PLANE_KEY_PATH = os.path.join(self.tmp.name, "plane_api_key")
         app.PLANE_API_KEY = ""
@@ -132,6 +254,12 @@ class NotifyRouterTests(unittest.TestCase):
         if token is not None:
             headers["X-Webhook-Token"] = token
         return headers
+
+    def api_headers(self, token="api-token-secret"):
+        return {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {token}",
+        }
 
     def test_enqueue_writes_persistent_json_file_and_returns_success(self):
         status, body = self.http_request(
@@ -352,6 +480,31 @@ class NotifyRouterTests(unittest.TestCase):
         self.worker._record_error(
             f"previous failure token={self.bot_token} chat={self.chat_id}"
         )
+        self.secrets.update({
+            "JENKINS_API_USER": "health-jenkins-user",
+            "JENKINS_API_TOKEN": "health-jenkins-token",
+            "TELEGRAM_ALLOWED_USER_IDS": "111",
+            "NOTIFY_API_TOKENS": '{"plane-controller":"health-api-token"}',
+        })
+        self.actions.create(
+            "jenkins_input_proceed",
+            {
+                "job_full_name": "apps/demo/promote-prod",
+                "build_number": 42,
+                "input_id": "approve",
+            },
+            message_text="pending approval",
+            now=1000.0,
+        )
+        self.interactions.create_interaction(
+            "plane-controller",
+            "health-request",
+            "pending interaction",
+            {"type": "none"},
+            self.chat_id,
+            1000.0,
+            2000.0,
+        )
         status, body = self.http_request("GET", "/health")
         self.assertEqual(status, 200)
         self.assertEqual(body["status"], "ok")
@@ -359,11 +512,20 @@ class NotifyRouterTests(unittest.TestCase):
         self.assertAlmostEqual(body["queue_oldest_age_seconds"], 10.0, places=2)
         self.assertIsNone(body["last_success_at"])
         self.assertFalse(body["worker_alive"])
+        self.assertFalse(body["poller_alive"])
+        self.assertTrue(body["approval_configured"])
+        self.assertTrue(body["api_configured"])
+        self.assertTrue(body["secrets_loaded"])
+        self.assertEqual(body["pending_actions"], 1)
+        self.assertEqual(body["pending_interactions"], 1)
         self.assertIn("[redacted]", body["last_error"])
         raw = json.dumps(body)
         self.assertNotIn(self.bot_token, raw)
         self.assertNotIn(self.chat_id, raw)
         self.assertNotIn(self.secret, raw)
+        self.assertNotIn("health-jenkins-token", raw)
+        self.assertNotIn("health-jenkins-user", raw)
+        self.assertNotIn("health-api-token", raw)
 
     def test_health_worker_alive_true_when_started(self):
         worker = app.RetryWorker(
@@ -478,8 +640,10 @@ class NotifyRouterTests(unittest.TestCase):
         self.addCleanup(fake.shutdown)
 
         app.TELEGRAM_API_BASE_URL = f"http://127.0.0.1:{fake_port}"
-        app.BOT_TOKEN = "tok123"
-        app.CHAT_ID = "chat456"
+        self.secrets.update({
+            "TELEGRAM_BOT_TOKEN": "tok123",
+            "TELEGRAM_CHAT_ID": "chat456",
+        })
 
         app.send_telegram("hello <b>world</b>")
         self.assertEqual(len(fake.received), 1)
@@ -490,6 +654,9 @@ class NotifyRouterTests(unittest.TestCase):
         self.assertEqual(payload["parse_mode"], "HTML")
         self.assertTrue(payload["disable_web_page_preview"])
 
+        result = app.send_telegram("with markup", reply_markup={"inline_keyboard": []})
+        self.assertEqual(result, 555)
+
         fake.mode = "429"
         with self.assertRaises(app.TelegramError) as ctx:
             app.send_telegram("rate limited")
@@ -499,6 +666,984 @@ class NotifyRouterTests(unittest.TestCase):
         self.assertIn("Too Many Requests", exc.description)
         self.assertNotIn("tok123", str(exc))
         self.assertNotIn("chat456", str(exc))
+
+    def _approval_payload(self):
+        return {
+            "schema": "homelab.notify/v1",
+            "source": "jenkins",
+            "event": "approval",
+            "status": "APPROVAL",
+            "title": "Approval required: apps/demo/promote-prod",
+            "summary": "Build #42 waiting for approval",
+            "fields": [
+                {"label": "Job", "value": "apps/demo/promote-prod"},
+                {"label": "Build", "value": "#42"},
+                {"label": "Note", "value": "<unsafe>"},
+            ],
+            "buttons": [
+                {
+                    "type": "callback",
+                    "label": "✅ Proceed",
+                    "action": "jenkins_input_proceed",
+                    "params": {
+                        "job_full_name": "apps/demo/promote-prod",
+                        "build_number": 42,
+                        "input_id": "approve",
+                    },
+                },
+                {
+                    "type": "url",
+                    "label": "Open in Jenkins",
+                    "url": "https://jenkins.kosmosys.work/job/apps/job/demo/job/promote-prod/42/input/",
+                },
+            ],
+        }
+
+    def test_structured_payload_enqueues_buttons_and_actions(self):
+        status, body = self.http_request(
+            "POST",
+            "/webhook/jenkins",
+            self._approval_payload(),
+            self.webhook_headers(self.secret),
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(body["queued"])
+
+        paths = self.queue.pending_paths()
+        self.assertEqual(len(paths), 1)
+        with open(paths[0], "r", encoding="utf-8") as fh:
+            stored = json.load(fh)
+        self.assertIn("Approval required", stored["text"])
+        self.assertIn("Build #42 waiting", stored["text"])
+        self.assertIn("&lt;unsafe&gt;", stored["text"])
+        self.assertNotIn("<unsafe>", stored["text"])
+
+        rows = stored["reply_markup"]["inline_keyboard"]
+        self.assertEqual(len(rows), 2)
+        callback_button = rows[0][0]
+        self.assertEqual(callback_button["text"], "✅ Proceed")
+        match = app.CALLBACK_DATA_RE.fullmatch(callback_button["callback_data"])
+        self.assertIsNotNone(match)
+        action_id = match.group(1)
+        self.assertEqual(stored["action_ids"], [action_id])
+        self.assertEqual(
+            rows[1][0],
+            {
+                "text": "Open in Jenkins",
+                "url": "https://jenkins.kosmosys.work/job/apps/job/demo/job/promote-prod/42/input/",
+            },
+        )
+
+        action = self.actions.get(action_id)
+        self.assertEqual(action["status"], "pending")
+        self.assertEqual(action["action"], "jenkins_input_proceed")
+        self.assertEqual(
+            action["params"],
+            {
+                "job_full_name": "apps/demo/promote-prod",
+                "build_number": 42,
+                "input_id": "approve",
+            },
+        )
+        self.assertEqual(action["message_text"], stored["text"])
+
+    def test_structured_payload_rejects_invalid_buttons(self):
+        base = {
+            "schema": "homelab.notify/v1",
+            "title": "Bad payload",
+        }
+        bad_buttons = [
+            {"type": "url", "label": "HTTP", "url": "http://jenkins.kosmosys.work/x"},
+            {"type": "url", "label": "Evil", "url": "https://evil.example/x"},
+            {
+                "type": "callback",
+                "label": "Traversal",
+                "action": "jenkins_input_proceed",
+                "params": {
+                    "job_full_name": "../secret",
+                    "build_number": 1,
+                    "input_id": "approve",
+                },
+            },
+            {
+                "type": "callback",
+                "label": "Unknown",
+                "action": "run_shell",
+                "params": {},
+            },
+        ]
+        for button in bad_buttons:
+            payload = dict(base)
+            payload["buttons"] = [button]
+            status, body = self.http_request(
+                "POST",
+                "/webhook/jenkins",
+                payload,
+                self.webhook_headers(self.secret),
+            )
+            self.assertEqual(status, 400, button)
+            self.assertIn("error", body)
+        self.assertEqual(self.queue.depth(), 0)
+        self.assertEqual(self.actions.pending_count(), 0)
+
+    def test_infisical_secret_manager_memory_only_and_rotation(self):
+        fake = ThreadingHTTPServer(("127.0.0.1", 0), FakeInfisicalHandler)
+        fake.requests = []
+        fake.secrets = [
+            {"secretKey": "TELEGRAM_BOT_TOKEN", "secretValue": "bot-from-infisical"},
+            {"secretKey": "TELEGRAM_CHAT_ID", "secretValue": "chat-from-infisical"},
+            {"secretKey": "JENKINS_API_USER", "secretValue": "notify-router"},
+            {"secretKey": "JENKINS_API_TOKEN", "secretValue": "jenkins-token-1"},
+            {"secretKey": "TELEGRAM_ALLOWED_USER_IDS", "secretValue": "111,222"},
+            {"secretKey": "IGNORED_SECRET", "secretValue": "ignored"},
+        ]
+        fake_port = fake.server_address[1]
+        fake_thread = threading.Thread(
+            target=fake.serve_forever,
+            kwargs={"poll_interval": 0.05},
+            daemon=True,
+        )
+        fake_thread.start()
+        self.addCleanup(fake.server_close)
+        self.addCleanup(fake_thread.join, 5)
+        self.addCleanup(fake.shutdown)
+
+        domain = f"http://127.0.0.1:{fake_port}"
+        fetched = notify_secrets.fetch_infisical_secrets(
+            domain,
+            "client-id",
+            "client-secret",
+            "project-123",
+            "prod",
+            "/",
+            timeout=5,
+        )
+        self.assertEqual(fetched["JENKINS_API_TOKEN"], "jenkins-token-1")
+        self.assertEqual(len(fake.requests), 2)
+        login_req, list_req = fake.requests
+        self.assertEqual(login_req["path"], "/api/v1/auth/universal-auth/login")
+        self.assertEqual(
+            login_req["body"],
+            {"clientId": "client-id", "clientSecret": "client-secret"},
+        )
+        self.assertEqual(list_req["auth"], "Bearer infisical-access-token")
+        self.assertIn("workspaceId=project-123", list_req["path"])
+        self.assertIn("environment=prod", list_req["path"])
+
+        current_values = {
+            "TELEGRAM_BOT_TOKEN": "bot-from-infisical",
+            "TELEGRAM_CHAT_ID": "chat-from-infisical",
+            "TELEGRAM_WEBHOOK_SHARED_SECRET": "webhook-from-infisical",
+            "JENKINS_API_USER": "notify-router",
+            "JENKINS_API_TOKEN": "jenkins-token-1",
+            "TELEGRAM_ALLOWED_USER_IDS": "111,222",
+        }
+        manager = app.SecretManager(
+            fetch=lambda: dict(current_values),
+            refresh_interval=300,
+            clock=lambda: 1000.0,
+        )
+        self.assertTrue(manager.load_once())
+        self.assertEqual(manager.get("JENKINS_API_TOKEN"), "jenkins-token-1")
+        self.assertEqual(manager.get("TELEGRAM_WEBHOOK_SHARED_SECRET"), "webhook-from-infisical")
+        self.assertEqual(manager.values().count("IGNORED_SECRET"), 0)
+        loaded, last_success, last_error = manager.snapshot()
+        self.assertTrue(loaded)
+        self.assertEqual(last_success, 1000.0)
+        self.assertIsNone(last_error)
+        self.assertFalse(os.path.exists(os.path.join(self.tmp.name, "notify_config.json")))
+
+        current_values["JENKINS_API_TOKEN"] = "jenkins-token-2"
+        current_values["TELEGRAM_ALLOWED_USER_IDS"] = "333"
+        self.assertTrue(manager.load_once())
+        self.assertEqual(manager.get("JENKINS_API_TOKEN"), "jenkins-token-2")
+        app.SECRETS = manager
+        self.assertEqual(app.current_setting("jenkins_api_token"), "jenkins-token-2")
+        self.assertEqual(app.current_allowed_user_ids(), {"333"})
+        self.assertFalse(os.path.exists(os.path.join(self.tmp.name, "notify_config.json")))
+
+    def test_worker_sends_reply_markup_and_marks_action_active(self):
+        record = self.actions.create(
+            "jenkins_input_proceed",
+            {
+                "job_full_name": "apps/demo/promote-prod",
+                "build_number": 42,
+                "input_id": "approve",
+            },
+            message_text="hello approval",
+            now=1000.0,
+            ttl=500,
+        )
+        markup = {
+            "inline_keyboard": [[{
+                "text": "✅ Proceed",
+                "callback_data": f"nr1:{record['id']}",
+            }]]
+        }
+        self.queue.enqueue(
+            "/webhook/jenkins",
+            "hello approval",
+            created_at=1000.0,
+            reply_markup=markup,
+            action_ids=[record["id"]],
+        )
+        captured = []
+
+        def sender(text, reply_markup=None):
+            captured.append((text, reply_markup))
+            return 777
+
+        worker = app.RetryWorker(
+            self.queue,
+            sender=sender,
+            clock=lambda: 1000.0,
+            actions=self.actions,
+        )
+        self.assertEqual(worker.process_one(now=1000.0), "sent")
+        self.assertEqual(captured, [("hello approval", markup)])
+        active = self.actions.get(record["id"])
+        self.assertEqual(active["status"], "active")
+        self.assertEqual(active["message_id"], 777)
+        reloaded = app.ActionStore(self.actions_dir).get(record["id"])
+        self.assertEqual(reloaded["status"], "active")
+        self.assertEqual(reloaded["message_id"], 777)
+        self.assertEqual(self.queue.depth(), 0)
+
+    def test_callback_poller_approves_once_and_edits_message(self):
+        self.secrets.update({"TELEGRAM_CHAT_ID": "12345"})
+        record = self.actions.create(
+            "jenkins_input_proceed",
+            {
+                "job_full_name": "apps/demo/promote-prod",
+                "build_number": 42,
+                "input_id": "approve",
+            },
+            message_text="Approval body",
+            now=1000.0,
+            ttl=1000,
+        )
+        self.actions.mark_active(record["id"], 777)
+        executed = []
+
+        def executor(action_record):
+            executed.append(action_record)
+            return True, "Input aprobado"
+
+        calls = []
+        batches = [[{
+            "update_id": 10,
+            "callback_query": {
+                "id": "cb1",
+                "from": {"id": 111, "is_bot": False},
+                "message": {"message_id": 777, "chat": {"id": 12345}},
+                "data": f"nr1:{record['id']}",
+            },
+        }]]
+
+        def api_call(method, payload, timeout=10):
+            calls.append((method, payload))
+            if method == "getUpdates":
+                return batches.pop(0) if batches else []
+            return True
+
+        poller = app.CallbackPoller(
+            self.actions,
+            executor=executor,
+            api_call=api_call,
+            allowed_ids_provider=lambda: {"111"},
+            clock=lambda: 1000.5,
+            offset_path=self.offset_path,
+        )
+        self.assertEqual(poller.poll_once(timeout=0, now=1000.5), 1)
+        self.assertEqual(len(executed), 1)
+        done = self.actions.get(record["id"])
+        self.assertEqual(done["status"], "done")
+        self.assertIn("aprobado", done["result"].lower())
+        with open(self.offset_path, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read().strip(), "11")
+        reloaded_poller = app.CallbackPoller(
+            self.actions,
+            api_call=lambda method, payload, timeout=10: [],
+            allowed_ids_provider=lambda: {"111"},
+            offset_path=self.offset_path,
+        )
+        self.assertEqual(reloaded_poller.offset, 11)
+
+        answer_calls = [p for m, p in calls if m == "answerCallbackQuery"]
+        self.assertTrue(answer_calls)
+        self.assertIn("Input aprobado", answer_calls[-1]["text"])
+        edit_calls = [p for m, p in calls if m == "editMessageText"]
+        self.assertEqual(len(edit_calls), 1)
+        self.assertEqual(edit_calls[0]["message_id"], 777)
+        self.assertEqual(edit_calls[0]["chat_id"], "12345")
+        self.assertIn("Aprobado", edit_calls[0]["text"])
+        self.assertEqual(edit_calls[0]["reply_markup"], {"inline_keyboard": []})
+
+        batches.append([{
+            "update_id": 11,
+            "callback_query": {
+                "id": "cb2",
+                "from": {"id": 111, "is_bot": False},
+                "message": {"message_id": 777, "chat": {"id": 12345}},
+                "data": f"nr1:{record['id']}",
+            },
+        }])
+        self.assertEqual(poller.poll_once(timeout=0, now=1000.6), 1)
+        self.assertEqual(len(executed), 1)
+        answer_calls = [p for m, p in calls if m == "answerCallbackQuery"]
+        self.assertIn("ya procesada", answer_calls[-1]["text"])
+        with open(self.offset_path, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read().strip(), "12")
+
+    def test_callback_poller_rejects_unauthorized_and_chat_mismatch(self):
+        self.secrets.update({"TELEGRAM_CHAT_ID": "12345"})
+        record = self.actions.create(
+            "jenkins_input_proceed",
+            {
+                "job_full_name": "apps/demo/promote-prod",
+                "build_number": 42,
+                "input_id": "approve",
+            },
+            message_text="Approval body",
+            now=1000.0,
+            ttl=1000,
+        )
+        self.actions.mark_active(record["id"], 777)
+        executed = []
+        calls = []
+        batches = [[
+            {
+                "update_id": 1,
+                "callback_query": {
+                    "id": "cb1",
+                    "from": {"id": 999, "is_bot": False},
+                    "message": {"message_id": 777, "chat": {"id": 12345}},
+                    "data": f"nr1:{record['id']}",
+                },
+            },
+            {
+                "update_id": 2,
+                "callback_query": {
+                    "id": "cb2",
+                    "from": {"id": 111, "is_bot": False},
+                    "message": {"message_id": 777, "chat": {"id": 99999}},
+                    "data": f"nr1:{record['id']}",
+                },
+            },
+        ]]
+
+        def api_call(method, payload, timeout=10):
+            calls.append((method, payload))
+            if method == "getUpdates":
+                return batches.pop(0) if batches else []
+            return True
+
+        poller = app.CallbackPoller(
+            self.actions,
+            executor=lambda action_record: executed.append(action_record) or (True, "ok"),
+            api_call=api_call,
+            allowed_ids_provider=lambda: {"111"},
+            clock=lambda: 1000.5,
+            offset_path=self.offset_path,
+        )
+        self.assertEqual(poller.poll_once(timeout=0, now=1000.5), 2)
+        self.assertEqual(executed, [])
+        action = self.actions.get(record["id"])
+        self.assertEqual(action["status"], "active")
+        answer_calls = [p for m, p in calls if m == "answerCallbackQuery"]
+        self.assertEqual(len(answer_calls), 2)
+        self.assertTrue(all(p["show_alert"] for p in answer_calls))
+        self.assertTrue(all("No autorizado" in p["text"] for p in answer_calls))
+
+    def test_callback_poller_failure_keeps_action_retryable(self):
+        self.secrets.update({"TELEGRAM_CHAT_ID": "12345"})
+        record = self.actions.create(
+            "jenkins_input_proceed",
+            {
+                "job_full_name": "apps/demo/promote-prod",
+                "build_number": 42,
+                "input_id": "approve",
+            },
+            message_text="Approval body",
+            now=1000.0,
+            ttl=1000,
+        )
+        self.actions.mark_active(record["id"], 777)
+        results = [(False, "Jenkins rechazo (HTTP 403)"), (True, "Input aprobado")]
+        calls = []
+        batches = [
+            [{
+                "update_id": 20,
+                "callback_query": {
+                    "id": "cb1",
+                    "from": {"id": 111, "is_bot": False},
+                    "message": {"message_id": 777, "chat": {"id": 12345}},
+                    "data": f"nr1:{record['id']}",
+                },
+            }],
+            [{
+                "update_id": 21,
+                "callback_query": {
+                    "id": "cb2",
+                    "from": {"id": 111, "is_bot": False},
+                    "message": {"message_id": 777, "chat": {"id": 12345}},
+                    "data": f"nr1:{record['id']}",
+                },
+            }],
+        ]
+
+        def api_call(method, payload, timeout=10):
+            calls.append((method, payload))
+            if method == "getUpdates":
+                return batches.pop(0) if batches else []
+            return True
+
+        poller = app.CallbackPoller(
+            self.actions,
+            executor=lambda action_record: results.pop(0),
+            api_call=api_call,
+            allowed_ids_provider=lambda: {"111"},
+            clock=lambda: 1000.5,
+            offset_path=self.offset_path,
+        )
+        self.assertEqual(poller.poll_once(timeout=0, now=1000.5), 1)
+        failed = self.actions.get(record["id"])
+        self.assertEqual(failed["status"], "active")
+        self.assertIn("HTTP 403", failed["last_error"])
+        answer_calls = [p for m, p in calls if m == "answerCallbackQuery"]
+        self.assertTrue(answer_calls[-1]["show_alert"])
+        self.assertIn("HTTP 403", answer_calls[-1]["text"])
+
+        self.assertEqual(poller.poll_once(timeout=0, now=1000.6), 1)
+        done = self.actions.get(record["id"])
+        self.assertEqual(done["status"], "done")
+        self.assertEqual(done["attempts"], 2)
+
+    def test_jenkins_client_fake_server_approves_input(self):
+        fake = ThreadingHTTPServer(("127.0.0.1", 0), FakeJenkinsHandler)
+        fake.requests = []
+        fake.mode = "ok"
+        fake_port = fake.server_address[1]
+        fake_thread = threading.Thread(
+            target=fake.serve_forever,
+            kwargs={"poll_interval": 0.05},
+            daemon=True,
+        )
+        fake_thread.start()
+        self.addCleanup(fake.server_close)
+        self.addCleanup(fake_thread.join, 5)
+        self.addCleanup(fake.shutdown)
+
+        token = "jenkins-api-secret-token"
+        self.secrets.update({
+            "JENKINS_API_USER": "notify-router",
+            "JENKINS_API_TOKEN": token,
+        })
+        app.JENKINS_INTERNAL_URL = f"http://127.0.0.1:{fake_port}"
+
+        action_record = {
+            "action": "jenkins_input_proceed",
+            "params": {
+                "job_full_name": "apps/demo/promote-prod",
+                "build_number": 42,
+                "input_id": "approve",
+            },
+        }
+        ok, message = app.execute_jenkins_action(action_record)
+        self.assertTrue(ok)
+        self.assertEqual(message, "Input aprobado")
+        self.assertNotIn(token, message)
+
+        self.assertEqual(len(fake.requests), 2)
+        crumb_req, post_req = fake.requests
+        self.assertEqual(crumb_req["method"], "GET")
+        self.assertEqual(crumb_req["path"], "/crumbIssuer/api/json")
+        expected_auth = "Basic " + base64.b64encode(
+            f"notify-router:{token}".encode("utf-8")
+        ).decode("ascii")
+        self.assertEqual(post_req["method"], "POST")
+        self.assertEqual(
+            post_req["path"],
+            "/job/apps/job/demo/job/promote-prod/42/input/approve/proceedEmpty",
+        )
+        self.assertEqual(post_req["auth"], expected_auth)
+        self.assertEqual(post_req["crumb"], "crumb-123")
+        self.assertEqual(post_req["body"], "")
+
+        fake.mode = "403"
+        ok, message = app.execute_jenkins_action(action_record)
+        self.assertFalse(ok)
+        self.assertIn("HTTP 403", message)
+        self.assertNotIn(token, message)
+
+    def test_interactions_api_choice_flow_claim_ack_and_auth(self):
+        self.secrets.update({
+            "NOTIFY_API_TOKENS": json.dumps({
+                "plane-controller": "api-token-secret",
+                "other-consumer": "other-token-secret",
+            })
+        })
+        payload = {
+            "consumer": "plane-controller",
+            "request_id": "plane:issue-123:choice",
+            "message": {
+                "title": "Choose an environment",
+                "summary": "Which env should be used?",
+                "fields": [{"label": "Ticket", "value": "PLN-123"}],
+                "buttons": [{
+                    "type": "url",
+                    "label": "Open ticket",
+                    "url": "https://plane.kosmosys.work/",
+                }],
+            },
+            "response": {
+                "type": "choice",
+                "prompt": "Select one option",
+                "ttl_seconds": 3600,
+                "options": [
+                    {"id": "staging", "label": "Staging"},
+                    {"id": "prod", "label": "Production"},
+                ],
+            },
+        }
+        status, _ = self.http_request(
+            "POST", "/notify-api/v1/interactions", payload
+        )
+        self.assertEqual(status, 401)
+        status, _ = self.http_request(
+            "POST",
+            "/notify-api/v1/interactions",
+            payload,
+            self.api_headers("wrong-token"),
+        )
+        self.assertEqual(status, 401)
+        status, _ = self.http_request(
+            "POST",
+            "/notify-api/v1/interactions",
+            payload,
+            self.api_headers("other-token-secret"),
+        )
+        self.assertEqual(status, 403)
+
+        status, body = self.http_request(
+            "POST",
+            "/notify-api/v1/interactions",
+            payload,
+            self.api_headers(),
+        )
+        self.assertEqual(status, 201)
+        self.assertTrue(body["created"])
+        request_id = body["request_id"]
+        interaction = self.interactions.get_interaction(request_id)
+        self.assertEqual(interaction["status"], "queued")
+        self.assertEqual(interaction["response_type"], "choice")
+
+        paths = self.queue.pending_paths()
+        self.assertEqual(len(paths), 1)
+        with open(paths[0], "r", encoding="utf-8") as fh:
+            queued = json.load(fh)
+        self.assertEqual(queued["interaction_id"], request_id)
+        rows = queued["reply_markup"]["inline_keyboard"]
+        self.assertEqual(rows[0][0]["text"], "Staging")
+        callback_data = rows[0][0]["callback_data"]
+        self.assertRegex(callback_data, r"^ir1:[0-9a-f]{32}$")
+        self.assertEqual(rows[2][0]["url"], "https://plane.kosmosys.work/")
+
+        status, duplicate = self.http_request(
+            "POST",
+            "/notify-api/v1/interactions",
+            payload,
+            self.api_headers(),
+        )
+        self.assertEqual(status, 200)
+        self.assertFalse(duplicate["created"])
+        self.assertEqual(self.queue.depth(), 1)
+
+        sent = []
+
+        def sender(text, reply_markup=None):
+            sent.append((text, reply_markup))
+            return 42
+
+        worker = app.RetryWorker(
+            self.queue,
+            sender=sender,
+            clock=lambda: 1000.0,
+            interactions=self.interactions,
+        )
+        self.assertEqual(worker.process_one(now=time.time() + 10), "sent")
+        self.assertEqual(len(sent), 1)
+        waiting = self.interactions.get_interaction(request_id)
+        self.assertEqual(waiting["status"], "waiting")
+        self.assertEqual(waiting["message_id"], 42)
+
+        calls = []
+        batches = [[{
+            "update_id": 1,
+            "callback_query": {
+                "id": "cb-choice",
+                "from": {"id": 111, "is_bot": False},
+                "message": {"message_id": 42, "chat": {"id": self.chat_id}},
+                "data": callback_data,
+            },
+        }]]
+
+        def api_call(method, payload, timeout=10):
+            calls.append((method, payload))
+            if method == "getUpdates":
+                return batches.pop(0) if batches else []
+            return True
+
+        poller = app.CallbackPoller(
+            self.actions,
+            interactions=self.interactions,
+            api_call=api_call,
+            allowed_ids_provider=lambda: {"111"},
+            clock=lambda: 1000.5,
+            offset_path=os.path.join(self.tmp.name, "choice_offset"),
+        )
+        self.assertEqual(poller.poll_once(timeout=0, now=1000.5), 1)
+        answered = self.interactions.get_interaction(request_id)
+        self.assertEqual(answered["status"], "answered")
+        answer_calls = [p for m, p in calls if m == "answerCallbackQuery"]
+        self.assertIn("Respuesta recibida", answer_calls[-1]["text"])
+        edit_calls = [p for m, p in calls if m == "editMessageText"]
+        self.assertEqual(len(edit_calls), 1)
+        self.assertIn("Staging", edit_calls[0]["text"])
+
+        status, _ = self.http_request(
+            "GET",
+            "/notify-api/v1/responses/next?consumer=plane-controller&wait=0&limit=1",
+        )
+        self.assertEqual(status, 401)
+        status, claimed = self.http_request(
+            "GET",
+            "/notify-api/v1/responses/next?consumer=plane-controller&wait=0&lease_seconds=30&limit=1",
+            headers=self.api_headers(),
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(len(claimed["responses"]), 1)
+        response = claimed["responses"][0]
+        self.assertEqual(response["request_id"], request_id)
+        self.assertEqual(response["kind"], "choice")
+        self.assertEqual(response["option_id"], "staging")
+        self.assertEqual(response["option_label"], "Staging")
+        lease_token = response["lease_token"]
+        response_id = response["response_id"]
+
+        status, _ = self.http_request(
+            "POST",
+            f"/notify-api/v1/responses/{response_id}/ack",
+            {"lease_token": lease_token},
+            self.api_headers("other-token-secret"),
+        )
+        self.assertEqual(status, 403)
+        status, ack_body = self.http_request(
+            "POST",
+            f"/notify-api/v1/responses/{response_id}/ack",
+            {"lease_token": "wrong-lease"},
+            self.api_headers(),
+        )
+        self.assertEqual(status, 409)
+        status, ack_body = self.http_request(
+            "POST",
+            f"/notify-api/v1/responses/{response_id}/ack",
+            {"lease_token": lease_token},
+            self.api_headers(),
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(ack_body["status"], "ok")
+        status, claimed_again = self.http_request(
+            "GET",
+            "/notify-api/v1/responses/next?consumer=plane-controller&wait=0&limit=1",
+            headers=self.api_headers(),
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(claimed_again["responses"], [])
+
+        status, detail = self.http_request(
+            "GET",
+            f"/notify-api/v1/interactions/{urllib.parse.quote(request_id, safe='')}",
+            headers=self.api_headers(),
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(detail["interaction"]["status"], "answered")
+        self.assertEqual(len(detail["interaction"]["responses"]), 1)
+
+        status, cancelled = self.http_request(
+            "POST",
+            "/notify-api/v1/interactions/cancel-me/cancel",
+            {},
+            self.api_headers(),
+        )
+        self.assertEqual(status, 404)
+
+    def test_interactions_api_cancel_and_validation(self):
+        self.secrets.update({
+            "NOTIFY_API_TOKENS": json.dumps({
+                "plane-controller": "api-token-secret",
+                "other-consumer": "other-token-secret",
+            })
+        })
+        status, body = self.http_request(
+            "POST",
+            "/notify-api/v1/interactions",
+            {
+                "consumer": "plane-controller",
+                "request_id": "cancel-me",
+                "message": {"title": "Cancel me"},
+                "response": {"type": "none"},
+            },
+            self.api_headers(),
+        )
+        self.assertEqual(status, 201)
+        self.assertEqual(body["request_id"], "cancel-me")
+        status, _ = self.http_request(
+            "POST",
+            "/notify-api/v1/interactions/cancel-me/cancel",
+            {},
+            self.api_headers("other-token-secret"),
+        )
+        self.assertEqual(status, 403)
+        status, body = self.http_request(
+            "POST",
+            "/notify-api/v1/interactions/cancel-me/cancel",
+            {},
+            self.api_headers(),
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(body["interaction"]["status"], "cancelled")
+
+        status, _ = self.http_request(
+            "POST",
+            "/notify-api/v1/interactions",
+            {
+                "consumer": "plane-controller",
+                "request_id": "bad-type",
+                "message": {"title": "Bad"},
+                "response": {"type": "form"},
+            },
+            self.api_headers(),
+        )
+        self.assertEqual(status, 400)
+        status, _ = self.http_request(
+            "POST",
+            "/notify-api/v1/interactions",
+            {
+                "consumer": "plane-controller",
+                "request_id": "bad-options",
+                "message": {"title": "Bad"},
+                "response": {
+                    "type": "choice",
+                    "options": [{"id": "only", "label": "Only"}],
+                    "ttl_seconds": 1,
+                },
+            },
+            self.api_headers(),
+        )
+        self.assertEqual(status, 400)
+
+    def test_interaction_text_reply_flow_and_authorization(self):
+        self.secrets.update({
+            "NOTIFY_API_TOKENS": json.dumps({"plane-controller": "api-token-secret"})
+        })
+        payload = {
+            "consumer": "plane-controller",
+            "request_id": "plane:issue-123:text",
+            "message": {
+                "title": "Ticket needs input",
+                "summary": "A developer asked a question",
+                "buttons": [{
+                    "type": "url",
+                    "label": "Open ticket",
+                    "url": "https://plane.kosmosys.work/ticket/123",
+                }],
+            },
+            "response": {
+                "type": "text",
+                "prompt": "Reply with your answer",
+                "ttl_seconds": 3600,
+            },
+        }
+        status, body = self.http_request(
+            "POST",
+            "/notify-api/v1/interactions",
+            payload,
+            self.api_headers(),
+        )
+        self.assertEqual(status, 201)
+        request_id = body["request_id"]
+        with open(self.queue.pending_paths()[0], "r", encoding="utf-8") as fh:
+            queued = json.load(fh)
+        self.assertEqual(queued["reply_markup"], {"force_reply": True, "selective": True})
+        self.assertIn("Reply with your answer", queued["text"])
+        self.assertIn("Open ticket", queued["text"])
+
+        worker = app.RetryWorker(
+            self.queue,
+            sender=lambda text, reply_markup=None: 43,
+            clock=lambda: 1000.0,
+            interactions=self.interactions,
+        )
+        self.assertEqual(worker.process_one(now=time.time() + 10), "sent")
+        waiting = self.interactions.get_interaction(request_id)
+        self.assertEqual(waiting["status"], "waiting")
+        self.assertEqual(waiting["message_id"], 43)
+
+        calls = []
+        batches = [[
+            {
+                "update_id": 10,
+                "message": {
+                    "message_id": 90,
+                    "from": {"id": 999, "is_bot": False},
+                    "chat": {"id": self.chat_id},
+                    "text": "unauthorized answer",
+                    "reply_to_message": {"message_id": 43},
+                },
+            },
+            {
+                "update_id": 11,
+                "message": {
+                    "message_id": 91,
+                    "from": {"id": 111, "is_bot": False},
+                    "chat": {"id": self.chat_id},
+                    "text": "Use staging and retry after 18:00",
+                    "reply_to_message": {"message_id": 43},
+                },
+            },
+        ]]
+
+        def api_call(method, payload, timeout=10):
+            calls.append((method, payload))
+            if method == "getUpdates":
+                return batches.pop(0) if batches else []
+            return True
+
+        poller = app.CallbackPoller(
+            self.actions,
+            interactions=self.interactions,
+            api_call=api_call,
+            allowed_ids_provider=lambda: {"111"},
+            clock=lambda: 1000.5,
+            offset_path=os.path.join(self.tmp.name, "text_offset"),
+        )
+        self.assertEqual(poller.poll_once(timeout=0, now=1000.5), 1)
+        answered = self.interactions.get_interaction(request_id)
+        self.assertEqual(answered["status"], "answered")
+        edit_calls = [p for m, p in calls if m == "editMessageText"]
+        self.assertEqual(len(edit_calls), 1)
+        self.assertIn("Respuesta recibida", edit_calls[0]["text"])
+
+        status, claimed = self.http_request(
+            "GET",
+            "/notify-api/v1/responses/next?consumer=plane-controller&wait=0&lease_seconds=30&limit=1",
+            headers=self.api_headers(),
+        )
+        self.assertEqual(status, 200)
+        response = claimed["responses"][0]
+        self.assertEqual(response["kind"], "text")
+        self.assertEqual(response["text"], "Use staging and retry after 18:00")
+        self.assertEqual(response["request_id"], request_id)
+        self.assertEqual(response["user_id"], "111")
+
+    def test_interaction_store_lease_expiry_nack_and_ack(self):
+        store = self.interactions
+        record, created, _ = store.create_interaction(
+            "plane-controller",
+            "lease-request",
+            "message",
+            {"type": "text"},
+            self.chat_id,
+            1000.0,
+            2000.0,
+        )
+        self.assertTrue(created)
+        store.mark_sent("lease-request", 55, 1000.0)
+        event, reason, _ = store.submit_text_response(
+            "lease-request", "human answer", 111, 1001.0
+        )
+        self.assertEqual(reason, "ok")
+
+        claimed = store.claim_responses("plane-controller", 5.0, 1, 1001.0)
+        self.assertEqual(len(claimed), 1)
+        first_lease = claimed[0]["lease_token"]
+        response_id = claimed[0]["response_id"]
+        self.assertEqual(store.claim_responses("plane-controller", 5.0, 1, 1003.0), [])
+        re_claimed = store.claim_responses("plane-controller", 5.0, 1, 1007.0)
+        self.assertEqual(len(re_claimed), 1)
+        second_lease = re_claimed[0]["lease_token"]
+        self.assertNotEqual(first_lease, second_lease)
+        self.assertEqual(
+            store.ack_response(response_id, "plane-controller", first_lease, 1007.0),
+            "lease_mismatch",
+        )
+        self.assertEqual(
+            store.nack_response(response_id, "plane-controller", second_lease, 1007.0),
+            "ok",
+        )
+        third = store.claim_responses("plane-controller", 5.0, 1, 1008.0)
+        self.assertEqual(len(third), 1)
+        third_lease = third[0]["lease_token"]
+        self.assertEqual(
+            store.ack_response(response_id, "plane-controller", third_lease, 1008.0),
+            "ok",
+        )
+        self.assertEqual(
+            store.ack_response(response_id, "plane-controller", third_lease, 1008.0),
+            "acknowledged",
+        )
+
+    def test_notify_client_library_round_trip(self):
+        self.secrets.update({
+            "NOTIFY_API_TOKENS": json.dumps({"plane-controller": "api-token-secret"})
+        })
+        client = notify_client.NotifyClient(
+            f"http://127.0.0.1:{self.port}",
+            "plane-controller",
+            "api-token-secret",
+        )
+        created = client.create_interaction(
+            {"title": "Client test", "summary": "Reply please"},
+            response={"type": "text"},
+            request_id="client-request",
+        )
+        self.assertTrue(created["created"])
+        self.assertEqual(created["request_id"], "client-request")
+        open_items = client.list_interactions(state="open")
+        self.assertEqual([item["request_id"] for item in open_items], ["client-request"])
+
+        worker = app.RetryWorker(
+            self.queue,
+            sender=lambda text, reply_markup=None: 60,
+            clock=lambda: 1000.0,
+            interactions=self.interactions,
+        )
+        self.assertEqual(worker.process_one(now=time.time() + 10), "sent")
+        event, reason, _ = self.interactions.submit_text_response(
+            "client-request", "hola", 111, 1000.5
+        )
+        self.assertEqual(reason, "ok")
+        seen = []
+        results = client.process_once(
+            lambda response: seen.append(response) or True,
+            wait=0,
+            lease_seconds=30,
+        )
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0]["status"], "acked")
+        self.assertEqual(seen[0]["text"], "hola")
+        detail = client.get_interaction("client-request")
+        self.assertEqual(detail["interaction"]["status"], "answered")
+
+        dummy = client.create_interaction(
+            {"title": "Cancel from client"},
+            response={"type": "none"},
+            request_id="client-cancel",
+        )
+        self.assertTrue(dummy["created"])
+        cancelled = client.cancel_interaction("client-cancel")
+        self.assertEqual(cancelled["interaction"]["status"], "cancelled")
 
 
 if __name__ == "__main__":
