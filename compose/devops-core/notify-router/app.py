@@ -1,19 +1,31 @@
 #!/usr/bin/env python3
 """
-notify-router: webhook-to-Telegram router with a durable retry queue + read-only Plane CE lookup proxy.
+notify-router: webhook-to-Telegram router with a durable retry queue, Telegram
+inline buttons / approval callbacks, generic interaction/response API, and
+read-only Plane CE lookup proxy. Secrets come from Infisical in memory only.
 Routes:
   GET  /health
   GET  /_ro/health
   GET  /_ro/workspaces/<ws>/issues/<IDENT>-<seq>/
   GET  /_ro/workspaces/<ws>/projects/<project_uuid>/issues/<issue_uuid>/comments/
-  POST /internal/plane-key   (internal devops network only; delivers PLANE_API_KEY from Jenkins)
+  POST /internal/plane-key      (internal devops network only; delivers PLANE_API_KEY from Jenkins)
+  GET  /notify-api/v1/interactions
+  GET  /notify-api/v1/interactions/<request_id>
+  GET  /notify-api/v1/responses/next
+  POST /notify-api/v1/interactions
+  POST /notify-api/v1/interactions/<request_id>/cancel
+  POST /notify-api/v1/responses/<response_id>/ack
+  POST /notify-api/v1/responses/<response_id>/nack
   POST /webhook/test
   POST /webhook/jenkins
   POST /webhook/grafana
   POST /webhook/plane
 """
+import base64
 import hmac
 import html
+import http.cookiejar
+import inspect
 import json
 import os
 import re
@@ -26,9 +38,9 @@ import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
-CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
-SHARED_SECRET = os.environ.get("WEBHOOK_SHARED_SECRET", "").strip()
+from interaction_store import InteractionConflict, InteractionStore
+from notify_secrets import SecretManager
+
 PORT = int(os.environ.get("PORT", "8085"))
 
 
@@ -58,6 +70,40 @@ TELEGRAM_API_BASE_URL = (
 PLANE_INTERNAL_URL = os.environ.get("PLANE_INTERNAL_URL", "http://plane-proxy:80").strip().rstrip("/")
 PLANE_WORKSPACE = os.environ.get("PLANE_WORKSPACE", "homelab").strip()
 PLANE_KEY_PATH = os.environ.get("PLANE_KEY_PATH", "/var/lib/notify-router/plane_api_key").strip()
+
+STATE_DIR = os.environ.get("NOTIFY_STATE_DIR", "/var/lib/notify-router").strip() or "/var/lib/notify-router"
+ACTIONS_DIR = os.environ.get("NOTIFY_ACTIONS_DIR", os.path.join(STATE_DIR, "actions")).strip()
+INTERACTIONS_DB = os.environ.get(
+    "NOTIFY_INTERACTIONS_DB", os.path.join(STATE_DIR, "interactions.db")
+).strip()
+TELEGRAM_OFFSET_PATH = os.environ.get(
+    "TELEGRAM_OFFSET_PATH", os.path.join(STATE_DIR, "telegram_offset")
+).strip()
+JENKINS_INTERNAL_URL = (
+    os.environ.get("JENKINS_INTERNAL_URL", "http://jenkins:8080").strip().rstrip("/")
+    or "http://jenkins:8080"
+)
+ALLOWED_URL_HOSTS = tuple(
+    host.strip().lower()
+    for host in os.environ.get(
+        "NOTIFY_ALLOWED_URL_HOSTS",
+        "jenkins.kosmosys.work,grafana.kosmosys.work,plane.kosmosys.work",
+    ).split(",")
+    if host.strip()
+)
+ACTION_TTL_SECONDS = max(60, _env_int("NOTIFY_ACTION_TTL_SECONDS", 172800))
+TELEGRAM_POLL_TIMEOUT = max(0, _env_int("TELEGRAM_POLL_TIMEOUT_SECONDS", 25))
+TELEGRAM_POLLING_ENABLED = os.environ.get("TELEGRAM_POLLING_ENABLED", "1").strip().lower() not in (
+    "0",
+    "false",
+    "no",
+    "off",
+)
+
+SECRETS = None
+INTERACTIONS = None
+ACTIONS = None
+POLLER = None
 
 # Only these exact shapes are proxied. The character classes exclude "/", ".", "%"
 # and "?", so no request path can escape the intended Plane API route.
@@ -109,9 +155,31 @@ def store_plane_key(key: str) -> None:
     _ = directory
 
 
+def _secret_values():
+    values = [PLANE_API_KEY]
+    if SECRETS is not None:
+        try:
+            values.extend(SECRETS.values())
+        except Exception:
+            pass
+    for env_name in ("INFISICAL_CLIENT_SECRET",):
+        value = os.environ.get(env_name, "").strip()
+        if value:
+            values.append(value)
+    return values
+
+
+def secret_value(key: str, default: str = "") -> str:
+    if SECRETS is not None:
+        value = SECRETS.get(key, default)
+        if value:
+            return value
+    return default
+
+
 def _redact(text) -> str:
     value = str(text)
-    for secret in (BOT_TOKEN, CHAT_ID, SHARED_SECRET, PLANE_API_KEY):
+    for secret in _secret_values():
         if secret:
             value = value.replace(secret, "[redacted]")
     return value
@@ -120,6 +188,55 @@ def _redact(text) -> str:
 def _log(message: str) -> None:
     sys.stdout.write(f"[notify-router] {message}\n")
     sys.stdout.flush()
+
+
+def _ensure_private_dir(path: str) -> None:
+    os.makedirs(path, exist_ok=True)
+    try:
+        os.chmod(path, 0o700)
+    except OSError:
+        pass
+
+
+def _fsync_directory(path: str) -> None:
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def _atomic_write_bytes(directory: str, path: str, raw: bytes, mode: int = 0o600) -> None:
+    _ensure_private_dir(directory)
+    tmp = os.path.join(
+        directory,
+        f".{os.path.basename(path)}.{uuid.uuid4().hex}.tmp",
+    )
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+    try:
+        os.write(fd, raw)
+        os.fsync(fd)
+    except Exception:
+        try:
+            os.close(fd)
+        finally:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+        raise
+    os.close(fd)
+    try:
+        os.chmod(tmp, mode)
+    except OSError:
+        pass
+    os.replace(tmp, path)
+    _fsync_directory(directory)
 
 
 class TelegramError(RuntimeError):
@@ -166,30 +283,30 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 _PLANE_OPENER = urllib.request.build_opener(_NoRedirect)
 
 
-def send_telegram(text: str) -> None:
-    if not BOT_TOKEN or not CHAT_ID:
-        raise TelegramError("TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID not set")
-    url = f"{TELEGRAM_API_BASE_URL}/bot{BOT_TOKEN}/sendMessage"
-    payload = json.dumps({
-        "chat_id": CHAT_ID,
-        "text": text[:4000],
-        "parse_mode": "HTML",
-        "disable_web_page_preview": True,
-    }).encode("utf-8")
+def telegram_api_call(method: str, payload: dict, timeout: float = 10):
+    bot_token = secret_value("TELEGRAM_BOT_TOKEN")
+    if not bot_token:
+        raise TelegramError("TELEGRAM_BOT_TOKEN not configured")
+    url = f"{TELEGRAM_API_BASE_URL}/bot{bot_token}/{method}"
+    body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     req = urllib.request.Request(
         url,
-        data=payload,
+        data=body_bytes,
         headers={"Content-Type": "application/json"},
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
             status = resp.status
-            raw = resp.read(65536)
+            raw = resp.read(1 << 20)
     except urllib.error.HTTPError as exc:
         raw = b""
         try:
             raw = exc.read(65536)
+        except Exception:
+            pass
+        try:
+            exc.close()
         except Exception:
             pass
         description, retry_after = _parse_telegram_response(
@@ -227,6 +344,30 @@ def send_telegram(text: str) -> None:
             description=description,
             retry_after=retry_after,
         )
+    if isinstance(body, dict):
+        return body.get("result")
+    return None
+
+
+def send_telegram(text: str, reply_markup=None):
+    bot_token = secret_value("TELEGRAM_BOT_TOKEN")
+    chat_id = secret_value("TELEGRAM_CHAT_ID")
+    if not bot_token or not chat_id:
+        raise TelegramError("TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID not configured")
+    payload = {
+        "chat_id": chat_id,
+        "text": text[:4000],
+        "parse_mode": "HTML",
+        "disable_web_page_preview": True,
+    }
+    if reply_markup:
+        payload["reply_markup"] = reply_markup
+    result = telegram_api_call("sendMessage", payload, timeout=10)
+    if isinstance(result, dict):
+        message_id = result.get("message_id")
+        if isinstance(message_id, int) and not isinstance(message_id, bool):
+            return message_id
+    return None
 
 
 def plane_get(path: str):
@@ -318,6 +459,351 @@ def render_message(route: str, data: dict):
     if route == "/webhook/plane":
         return format_plane(data)
     return None
+
+
+HOMELAB_NOTIFY_SCHEMA = "homelab.notify/v1"
+CALLBACK_DATA_PREFIX = "nr1:"
+CALLBACK_DATA_RE = re.compile(r"^nr1:([0-9a-f]{32})$")
+INTERACTION_CALLBACK_RE = re.compile(r"^ir1:([0-9a-f]{32})$")
+JENKINS_JOB_SEGMENT_RE = re.compile(r"^[^\x00-\x1f\x7f/\\]{1,200}$")
+JENKINS_INPUT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,100}$")
+ALLOWED_CALLBACK_ACTIONS = ("jenkins_input_proceed",)
+KNOWN_WEBHOOK_ROUTES = (
+    "/webhook/test",
+    "/webhook/jenkins",
+    "/webhook/grafana",
+    "/webhook/plane",
+)
+
+
+class PayloadError(ValueError):
+    pass
+
+
+def _button_label(value) -> str:
+    if not isinstance(value, str):
+        raise PayloadError("button label must be a string")
+    label = value.strip()
+    if not label or len(label) > 64 or any(ord(ch) < 32 or ord(ch) == 127 for ch in label):
+        raise PayloadError("invalid button label")
+    return label
+
+
+def _validate_button_url(value) -> str:
+    if not isinstance(value, str) or len(value) > 2000:
+        raise PayloadError("invalid button url")
+    parsed = urllib.parse.urlparse(value)
+    if parsed.scheme != "https":
+        raise PayloadError("button url must use https")
+    if parsed.username or parsed.password:
+        raise PayloadError("button url must not contain credentials")
+    hostname = (parsed.hostname or "").lower()
+    if not hostname or hostname not in ALLOWED_URL_HOSTS:
+        raise PayloadError("button url host not allowed")
+    return value
+
+
+def validate_jenkins_proceed_params(params: dict) -> dict:
+    if not isinstance(params, dict):
+        raise PayloadError("invalid jenkins_input_proceed params")
+    expected = {"job_full_name", "build_number", "input_id"}
+    if set(params.keys()) != expected:
+        raise PayloadError("invalid jenkins_input_proceed params keys")
+    job_full_name = params.get("job_full_name")
+    if not isinstance(job_full_name, str) or not job_full_name or len(job_full_name) > 1000:
+        raise PayloadError("invalid job_full_name")
+    segments = job_full_name.split("/")
+    if not segments or len(segments) > 12:
+        raise PayloadError("invalid job_full_name")
+    for segment in segments:
+        if segment in (".", "..") or not JENKINS_JOB_SEGMENT_RE.fullmatch(segment):
+            raise PayloadError("invalid job_full_name segment")
+
+    build_raw = params.get("build_number")
+    if isinstance(build_raw, bool):
+        raise PayloadError("invalid build_number")
+    if isinstance(build_raw, int):
+        build_number = build_raw
+    elif isinstance(build_raw, str) and build_raw.isdigit():
+        build_number = int(build_raw)
+    else:
+        raise PayloadError("invalid build_number")
+    if build_number <= 0 or build_number > 10 ** 12:
+        raise PayloadError("invalid build_number")
+
+    input_id = params.get("input_id")
+    if not isinstance(input_id, str) or not JENKINS_INPUT_ID_RE.fullmatch(input_id):
+        raise PayloadError("invalid input_id")
+
+    return {
+        "job_full_name": job_full_name,
+        "build_number": build_number,
+        "input_id": input_id,
+    }
+
+
+def _validate_structured_button(button: dict) -> dict:
+    if not isinstance(button, dict):
+        raise PayloadError("button must be an object")
+    kind = button.get("type")
+    if kind == "url":
+        label = _button_label(button.get("label"))
+        url = _validate_button_url(button.get("url"))
+        return {"type": "url", "label": label, "url": url}
+    if kind == "callback":
+        label = _button_label(button.get("label"))
+        action = button.get("action")
+        if action not in ALLOWED_CALLBACK_ACTIONS:
+            raise PayloadError("callback action not allowed")
+        params = validate_jenkins_proceed_params(button.get("params"))
+        return {
+            "type": "callback",
+            "label": label,
+            "action": action,
+            "params": params,
+        }
+    raise PayloadError("unsupported button type")
+
+
+def _render_structured(data: dict):
+    if data.get("schema") != HOMELAB_NOTIFY_SCHEMA:
+        raise PayloadError("unsupported schema")
+    source = data.get("source") or "jenkins"
+    event = data.get("event") or ""
+    status = data.get("status") or ("APPROVAL" if event == "approval" else "INFO")
+    if not isinstance(source, str) or not isinstance(event, str):
+        raise PayloadError("invalid source or event")
+    if not isinstance(status, str):
+        raise PayloadError("invalid status")
+    source = source.strip()[:64] or "jenkins"
+    event = event.strip()[:64]
+    status = status.strip()[:64] or "INFO"
+    title_raw = data.get("title")
+    if title_raw is None:
+        title = f"{source} · {status}"
+    elif isinstance(title_raw, str):
+        title = title_raw.strip()[:300]
+    else:
+        raise PayloadError("invalid title")
+    if not title:
+        raise PayloadError("invalid title")
+
+    summary_raw = data.get("summary", data.get("message", ""))
+    if summary_raw is None:
+        summary = ""
+    elif isinstance(summary_raw, str):
+        summary = summary_raw
+    else:
+        summary = str(summary_raw)
+    if len(summary) > 3000:
+        raise PayloadError("summary too long")
+
+    fields = data.get("fields") or []
+    if not isinstance(fields, list) or len(fields) > 20:
+        raise PayloadError("invalid fields")
+    rendered_fields = []
+    for field in fields:
+        if not isinstance(field, dict):
+            raise PayloadError("invalid field")
+        label = field.get("label")
+        value = field.get("value", "")
+        if not isinstance(label, str):
+            raise PayloadError("invalid field label")
+        label = label.strip()
+        if not label or len(label) > 100:
+            raise PayloadError("invalid field label")
+        if value is None:
+            value = ""
+        elif not isinstance(value, str):
+            value = str(value)
+        if len(value) > 1000:
+            raise PayloadError("field value too long")
+        rendered_fields.append((label, value))
+
+    buttons = data.get("buttons") or []
+    if not isinstance(buttons, list) or len(buttons) > 8:
+        raise PayloadError("invalid buttons")
+    rendered_buttons = [_validate_structured_button(button) for button in buttons]
+    if sum(1 for button in rendered_buttons if button["type"] == "callback") > 1:
+        raise PayloadError("at most one callback button is allowed")
+
+    icon = {
+        "SUCCESS": "✅",
+        "FAILURE": "🚨",
+        "ERROR": "🚨",
+        "APPROVAL": "⏳",
+        "UNSTABLE": "⚠️",
+        "WARNING": "⚠️",
+    }.get(status.upper(), "🔔")
+    lines = [f"{icon} <b>{esc(title)}</b>"]
+    if summary:
+        lines.append(esc(summary))
+    for label, value in rendered_fields:
+        lines.append(f"• <b>{esc(label)}</b>: {esc(value)}")
+    text = "\n".join(lines)[:4000]
+    return text, rendered_buttons
+
+
+def render_webhook(route: str, data):
+    if isinstance(data, dict) and "schema" in data:
+        text, buttons = _render_structured(data)
+        return {"text": text, "buttons": buttons}
+    text = render_message(route, data)
+    if text is None:
+        return None
+    return {"text": text[:4000], "buttons": []}
+
+
+INTERACTION_CONSUMER_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+INTERACTION_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._:@-]{1,200}$")
+INTERACTION_OPTION_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,64}$")
+
+
+def _render_interaction_message(message: dict):
+    if not isinstance(message, dict):
+        raise PayloadError("message must be an object")
+    title_raw = message.get("title")
+    if title_raw is None:
+        title = "Notificacion"
+    elif isinstance(title_raw, str):
+        title = title_raw.strip()[:300]
+    else:
+        raise PayloadError("invalid message title")
+    if not title:
+        raise PayloadError("invalid message title")
+    status_raw = message.get("status") or "INFO"
+    if not isinstance(status_raw, str):
+        raise PayloadError("invalid message status")
+    status = status_raw.strip()[:64] or "INFO"
+    summary_raw = message.get("summary", message.get("message", ""))
+    if summary_raw is None:
+        summary = ""
+    elif isinstance(summary_raw, str):
+        summary = summary_raw
+    else:
+        summary = str(summary_raw)
+    if len(summary) > 3000:
+        raise PayloadError("message summary too long")
+    fields = message.get("fields") or []
+    if not isinstance(fields, list) or len(fields) > 20:
+        raise PayloadError("invalid message fields")
+    rendered_fields = []
+    for field in fields:
+        if not isinstance(field, dict):
+            raise PayloadError("invalid field")
+        label = field.get("label")
+        value = field.get("value", "")
+        if not isinstance(label, str) or not label.strip() or len(label.strip()) > 100:
+            raise PayloadError("invalid field label")
+        if value is None:
+            value = ""
+        elif not isinstance(value, str):
+            value = str(value)
+        if len(value) > 1000:
+            raise PayloadError("field value too long")
+        rendered_fields.append((label.strip(), value))
+    buttons = message.get("buttons") or []
+    if not isinstance(buttons, list) or len(buttons) > 8:
+        raise PayloadError("invalid message buttons")
+    url_buttons = []
+    for button in buttons:
+        if not isinstance(button, dict):
+            raise PayloadError("invalid button")
+        if button.get("type") not in (None, "url"):
+            raise PayloadError("interaction message only supports url buttons")
+        label = _button_label(button.get("label"))
+        url = _validate_button_url(button.get("url"))
+        url_buttons.append((label, url))
+    icon = {
+        "SUCCESS": "✅",
+        "FAILURE": "🚨",
+        "ERROR": "🚨",
+        "APPROVAL": "⏳",
+        "UNSTABLE": "⚠️",
+        "WARNING": "⚠️",
+    }.get(status.upper(), "🔔")
+    lines = [f"{icon} <b>{esc(title)}</b>"]
+    if summary:
+        lines.append(esc(summary))
+    for label, value in rendered_fields:
+        lines.append(f"• <b>{esc(label)}</b>: {esc(value)}")
+    return "\n".join(lines)[:4000], url_buttons
+
+
+def validate_interaction_response(response) -> dict:
+    if response is None:
+        response = {"type": "none"}
+    if not isinstance(response, dict):
+        raise PayloadError("response must be an object")
+    response_type = response.get("type") or "none"
+    if not isinstance(response_type, str) or response_type not in ("none", "text", "choice"):
+        raise PayloadError("unsupported response type")
+    ttl_raw = response.get("ttl_seconds", 86400)
+    if isinstance(ttl_raw, bool) or not isinstance(ttl_raw, (int, float)):
+        raise PayloadError("invalid ttl_seconds")
+    ttl = float(ttl_raw)
+    if ttl < 60 or ttl > 30 * 86400:
+        raise PayloadError("ttl_seconds out of range")
+    if response.get("single_use") is False:
+        raise PayloadError("multi-response interactions are not supported")
+    prompt_raw = response.get("prompt", "")
+    if prompt_raw is None:
+        prompt = ""
+    elif isinstance(prompt_raw, str):
+        prompt = prompt_raw.strip()
+    else:
+        raise PayloadError("invalid response prompt")
+    if len(prompt) > 500:
+        raise PayloadError("response prompt too long")
+    spec = {
+        "type": response_type,
+        "ttl_seconds": ttl,
+        "single_use": True,
+        "prompt": prompt,
+    }
+    if response_type == "choice":
+        options_raw = response.get("options")
+        if not isinstance(options_raw, list) or not options_raw or len(options_raw) > 10:
+            raise PayloadError("choice response requires 1..10 options")
+        options = []
+        seen_ids = set()
+        for option in options_raw:
+            if not isinstance(option, dict):
+                raise PayloadError("invalid option")
+            option_id = option.get("id")
+            if not isinstance(option_id, str) or not INTERACTION_OPTION_ID_RE.fullmatch(option_id):
+                raise PayloadError("invalid option id")
+            if option_id in seen_ids:
+                raise PayloadError("duplicate option id")
+            seen_ids.add(option_id)
+            label = _button_label(option.get("label"))
+            options.append({"id": option_id, "label": label})
+        spec["options"] = options
+    if response_type == "text":
+        max_raw = response.get("max_length", 4000)
+        if isinstance(max_raw, bool) or not isinstance(max_raw, int) or max_raw < 1 or max_raw > 4000:
+            raise PayloadError("invalid max_length")
+        spec["max_length"] = max_raw
+    return spec
+
+
+def parse_api_tokens() -> dict:
+    raw = secret_value("NOTIFY_API_TOKENS")
+    mapping = {}
+    if raw:
+        try:
+            data = json.loads(raw)
+        except Exception:
+            data = None
+        if isinstance(data, dict):
+            for consumer, token in data.items():
+                if isinstance(consumer, str) and isinstance(token, str) and token:
+                    mapping[consumer] = token
+    if not mapping:
+        single = secret_value("NOTIFY_API_TOKEN")
+        if single:
+            mapping["*"] = single
+    return mapping
 
 
 class QueueFull(Exception):
@@ -422,7 +908,15 @@ class MessageQueue:
         age = float(now) - (oldest_ns / 1_000_000_000)
         return len(paths), max(0.0, age)
 
-    def enqueue(self, route: str, text: str, created_at=None) -> dict:
+    def enqueue(
+        self,
+        route: str,
+        text: str,
+        created_at=None,
+        reply_markup=None,
+        action_ids=None,
+        interaction_id=None,
+    ) -> dict:
         now = time.time() if created_at is None else float(created_at)
         with self._lock:
             if len(self.pending_paths()) >= self.max_messages:
@@ -448,6 +942,12 @@ class MessageQueue:
                 "attempts": 0,
                 "next_attempt_at": now,
             }
+            if reply_markup:
+                payload["reply_markup"] = reply_markup
+            if action_ids:
+                payload["action_ids"] = list(action_ids)
+            if interaction_id:
+                payload["interaction_id"] = str(interaction_id)
             self._atomic_write(path, payload)
             return payload
 
@@ -474,6 +974,21 @@ class MessageQueue:
             raise QueueCorrupt("invalid attempts")
         if "last_error" in data and data["last_error"] is not None and not isinstance(data["last_error"], str):
             raise QueueCorrupt("invalid last_error")
+        if (
+            "reply_markup" in data
+            and data["reply_markup"] is not None
+            and not isinstance(data["reply_markup"], dict)
+        ):
+            raise QueueCorrupt("invalid reply_markup")
+        if "action_ids" in data:
+            action_ids = data["action_ids"]
+            if not isinstance(action_ids, list) or not all(
+                isinstance(item, str) and CALLBACK_DATA_RE.fullmatch(f"{CALLBACK_DATA_PREFIX}{item}")
+                for item in action_ids
+            ):
+                raise QueueCorrupt("invalid action_ids")
+        if "interaction_id" in data and data["interaction_id"] is not None and not isinstance(data["interaction_id"], str):
+            raise QueueCorrupt("invalid interaction_id")
         return data
 
     def update(self, path: str, payload: dict) -> None:
@@ -510,6 +1025,8 @@ class RetryWorker:
         clock=None,
         initial_delay=None,
         max_delay=None,
+        actions=None,
+        interactions=None,
     ):
         self.queue = queue
         self.sender = sender
@@ -518,6 +1035,8 @@ class RetryWorker:
             RETRY_INITIAL_SECONDS if initial_delay is None else float(initial_delay)
         )
         self.max_delay = RETRY_MAX_SECONDS if max_delay is None else float(max_delay)
+        self.actions = actions
+        self.interactions = interactions
         self._state_lock = threading.Lock()
         self.last_success_at = None
         self.last_error = None
@@ -598,6 +1117,29 @@ class RetryWorker:
             text = f"{type(exc).__name__}: {exc}"
         return _redact(text)[:500]
 
+    @staticmethod
+    def _invoke_sender(sender, text: str, reply_markup):
+        try:
+            signature = inspect.signature(sender)
+        except (TypeError, ValueError):
+            try:
+                return sender(text, reply_markup=reply_markup)
+            except TypeError:
+                return sender(text)
+        params = signature.parameters
+        if "reply_markup" in params:
+            return sender(text, reply_markup=reply_markup)
+        if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            return sender(text, reply_markup=reply_markup)
+        positional = [
+            p
+            for p in params.values()
+            if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        ]
+        if len(positional) >= 2:
+            return sender(text, reply_markup)
+        return sender(text)
+
     def process_one(self, now=None) -> str:
         if now is None:
             now = self.clock()
@@ -639,9 +1181,21 @@ class RetryWorker:
             self._last_delay = next_attempt_at - now_f
             return "not_due"
 
+        interaction_id = msg.get("interaction_id")
+        if interaction_id and self.interactions is not None:
+            interaction = self.interactions.get_interaction(interaction_id, now=now_f)
+            if interaction is None or interaction["status"] in ("expired", "cancelled", "answered"):
+                try:
+                    self.queue.delete(path)
+                except OSError:
+                    pass
+                _log(f"skipped interaction message id={msg_id} request_id={interaction_id}")
+                return "sent"
+
         sender = self.sender if self.sender is not None else send_telegram
+        reply_markup = msg.get("reply_markup")
         try:
-            sender(msg["text"])
+            send_result = self._invoke_sender(sender, msg["text"], reply_markup)
         except Exception as exc:
             attempts = int(msg.get("attempts", 0)) + 1
             status = getattr(exc, "status", None)
@@ -666,6 +1220,31 @@ class RetryWorker:
                 f"next_retry_in={delay:g}s error={error_text}"
             )
             return "failed"
+
+        message_id = None
+        if isinstance(send_result, int) and not isinstance(send_result, bool):
+            message_id = send_result
+        elif isinstance(send_result, dict):
+            value = send_result.get("message_id")
+            if isinstance(value, int) and not isinstance(value, bool):
+                message_id = value
+        if self.actions is not None:
+            for action_id in msg.get("action_ids") or []:
+                try:
+                    self.actions.mark_active(action_id, message_id)
+                except Exception as action_exc:
+                    _log(
+                        f"failed to activate action id={action_id}: "
+                        f"{_redact(type(action_exc).__name__)}"
+                    )
+        if interaction_id and self.interactions is not None:
+            try:
+                self.interactions.mark_sent(interaction_id, message_id, now_f)
+            except Exception as interaction_exc:
+                _log(
+                    f"failed to mark interaction sent id={interaction_id}: "
+                    f"{_redact(type(interaction_exc).__name__)}"
+                )
 
         try:
             self.queue.delete(path)
@@ -708,9 +1287,804 @@ class RetryWorker:
             self._wake.clear()
 
 
+CONFIG_KEY_ENV = {
+    "jenkins_api_user": "JENKINS_API_USER",
+    "jenkins_api_token": "JENKINS_API_TOKEN",
+    "telegram_allowed_user_ids": "TELEGRAM_ALLOWED_USER_IDS",
+}
+
+
+def current_setting(key: str) -> str:
+    env_name = CONFIG_KEY_ENV.get(key)
+    if not env_name:
+        return ""
+    return secret_value(env_name)
+
+
+def current_allowed_user_ids():
+    raw = current_setting("telegram_allowed_user_ids")
+    return {part.strip() for part in raw.split(",") if part.strip()}
+
+
+class ActionStore:
+    ACTION_ID_RE = re.compile(r"^[0-9a-f]{32}$")
+
+    def __init__(self, directory: str):
+        self.directory = directory
+        self._lock = threading.RLock()
+        _ensure_private_dir(self.directory)
+
+    def _path(self, action_id: str):
+        if not isinstance(action_id, str) or not self.ACTION_ID_RE.fullmatch(action_id):
+            return None
+        return os.path.join(self.directory, f"{action_id}.json")
+
+    def _read_unlocked(self, action_id: str):
+        path = self._path(action_id)
+        if path is None:
+            return None
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+        except (OSError, ValueError):
+            return None
+        if not isinstance(data, dict) or data.get("id") != action_id:
+            return None
+        return data
+
+    def _write_unlocked(self, action_id: str, data: dict) -> None:
+        path = self._path(action_id)
+        if path is None:
+            raise ValueError("invalid action id")
+        raw = json.dumps(data, ensure_ascii=False, sort_keys=True).encode("utf-8")
+        _atomic_write_bytes(self.directory, path, raw, mode=0o600)
+
+    def create(
+        self,
+        action: str,
+        params: dict,
+        message_text: str = "",
+        now=None,
+        ttl=None,
+    ) -> dict:
+        if action not in ALLOWED_CALLBACK_ACTIONS:
+            raise ValueError("callback action not allowed")
+        if action == "jenkins_input_proceed":
+            params = validate_jenkins_proceed_params(params)
+        created = time.time() if now is None else float(now)
+        ttl_value = ACTION_TTL_SECONDS if ttl is None else float(ttl)
+        action_id = uuid.uuid4().hex
+        record = {
+            "id": action_id,
+            "action": action,
+            "params": params,
+            "status": "pending",
+            "created_at": created,
+            "updated_at": created,
+            "expires_at": created + ttl_value,
+            "chat_id": secret_value("TELEGRAM_CHAT_ID"),
+            "message_id": None,
+            "message_text": str(message_text)[:4000],
+            "attempts": 0,
+        }
+        with self._lock:
+            self._write_unlocked(action_id, record)
+        return record
+
+    def get(self, action_id: str):
+        with self._lock:
+            return self._read_unlocked(action_id)
+
+    def delete(self, action_id: str) -> bool:
+        path = self._path(action_id)
+        if path is None:
+            return False
+        with self._lock:
+            try:
+                os.remove(path)
+                return True
+            except OSError:
+                return False
+
+    def mark_active(self, action_id: str, message_id=None):
+        with self._lock:
+            data = self._read_unlocked(action_id)
+            if data is None:
+                return None
+            changed = False
+            if data.get("status") == "pending":
+                data["status"] = "active"
+                changed = True
+            if message_id is not None and data.get("message_id") is None:
+                data["message_id"] = message_id
+                changed = True
+            if changed:
+                data["updated_at"] = time.time()
+                self._write_unlocked(action_id, data)
+            return data
+
+    def claim(self, action_id: str, user_id, message_id, now: float):
+        with self._lock:
+            data = self._read_unlocked(action_id)
+            if data is None:
+                return None, "unknown"
+            if data.get("status") == "expired":
+                return data, "expired"
+            try:
+                expires_at = float(data.get("expires_at", 0))
+            except (TypeError, ValueError):
+                expires_at = 0.0
+            if now > expires_at:
+                if data.get("status") in ("pending", "active"):
+                    data["status"] = "expired"
+                    data["updated_at"] = now
+                    self._write_unlocked(action_id, data)
+                return data, "expired"
+            status = data.get("status")
+            if status not in ("pending", "active"):
+                return data, str(status or "unavailable")
+            data["status"] = "executing"
+            data["telegram_user_id"] = str(user_id)
+            if message_id is not None:
+                data["message_id"] = message_id
+            data["attempts"] = int(data.get("attempts", 0)) + 1
+            data["started_at"] = now
+            data["updated_at"] = now
+            data.pop("last_error", None)
+            self._write_unlocked(action_id, data)
+            return data, "claimed"
+
+    def mark_done(self, action_id: str, result: str, now: float) -> None:
+        with self._lock:
+            data = self._read_unlocked(action_id)
+            if data is None or data.get("status") != "executing":
+                return
+            data["status"] = "done"
+            data["result"] = _redact(result)[:300]
+            data["updated_at"] = now
+            self._write_unlocked(action_id, data)
+
+    def mark_failed(self, action_id: str, error: str, now: float) -> None:
+        with self._lock:
+            data = self._read_unlocked(action_id)
+            if data is None or data.get("status") != "executing":
+                return
+            try:
+                expired = now > float(data.get("expires_at", 0))
+            except (TypeError, ValueError):
+                expired = True
+            data["status"] = "expired" if expired else "active"
+            data["last_error"] = _redact(error)[:300]
+            data["updated_at"] = now
+            self._write_unlocked(action_id, data)
+
+    def prune(self, now=None, retention_seconds: float = 86400.0) -> None:
+        if now is None:
+            now = time.time()
+        now_f = float(now)
+        with self._lock:
+            try:
+                names = os.listdir(self.directory)
+            except OSError:
+                return
+            for name in names:
+                if not name.endswith(".json") or name.startswith("."):
+                    continue
+                action_id = name[:-5]
+                if not self.ACTION_ID_RE.fullmatch(action_id):
+                    continue
+                data = self._read_unlocked(action_id)
+                if data is None:
+                    continue
+                try:
+                    expires_at = float(data.get("expires_at", 0))
+                except (TypeError, ValueError):
+                    expires_at = 0.0
+                if now_f > expires_at + retention_seconds:
+                    path = self._path(action_id)
+                    if path:
+                        try:
+                            os.remove(path)
+                        except OSError:
+                            pass
+
+    def pending_count(self) -> int:
+        with self._lock:
+            try:
+                names = os.listdir(self.directory)
+            except OSError:
+                return 0
+            count = 0
+            for name in names:
+                if not name.endswith(".json") or name.startswith("."):
+                    continue
+                action_id = name[:-5]
+                data = self._read_unlocked(action_id)
+                if data and data.get("status") in ("pending", "active"):
+                    count += 1
+            return count
+
+
+def _load_offset(path: str) -> int:
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            value = int(fh.read().strip())
+        return max(0, value)
+    except (OSError, ValueError):
+        return 0
+
+
+def _save_offset(path: str, offset: int) -> None:
+    directory = os.path.dirname(path) or "."
+    _atomic_write_bytes(
+        directory,
+        path,
+        str(max(0, int(offset))).encode("ascii"),
+        mode=0o600,
+    )
+
+
+class JenkinsError(RuntimeError):
+    pass
+
+
+class JenkinsClient:
+    def __init__(self, base_url: str, user: str, token: str, timeout: float = 10.0):
+        self.base_url = base_url.rstrip("/")
+        self.timeout = timeout
+        creds = base64.b64encode(f"{user}:{token}".encode("utf-8")).decode("ascii")
+        self.auth_header = f"Basic {creds}"
+        self.cookies = http.cookiejar.CookieJar()
+        self.opener = urllib.request.build_opener(
+            urllib.request.HTTPCookieProcessor(self.cookies),
+            _NoRedirect,
+        )
+        self.crumb_field = None
+        self.crumb_value = None
+
+    def _request(self, method: str, path: str, body=None):
+        headers = {
+            "Authorization": self.auth_header,
+            "Accept": "application/json",
+        }
+        if method != "GET" and self.crumb_field and self.crumb_value:
+            headers[self.crumb_field] = self.crumb_value
+        req = urllib.request.Request(
+            f"{self.base_url}{path}",
+            data=body,
+            headers=headers,
+            method=method,
+        )
+        try:
+            with self.opener.open(req, timeout=self.timeout) as resp:
+                raw = resp.read(65536).decode("utf-8", errors="replace")
+                return resp.status, raw
+        except urllib.error.HTTPError as exc:
+            try:
+                raw = exc.read(65536).decode("utf-8", errors="replace")
+            except Exception:
+                raw = ""
+            try:
+                exc.close()
+            except Exception:
+                pass
+            return exc.code, raw
+        except Exception as exc:
+            raise JenkinsError(_redact(f"{type(exc).__name__}: {exc}")[:300]) from None
+
+    def fetch_crumb(self) -> None:
+        status, body = self._request("GET", "/crumbIssuer/api/json")
+        if status == 200:
+            try:
+                data = json.loads(body)
+                field = data.get("crumbRequestField")
+                value = data.get("crumb")
+            except Exception:
+                raise JenkinsError("Jenkins crumb response invalid")
+            if field and value:
+                self.crumb_field = str(field)
+                self.crumb_value = str(value)
+            return
+        if status in (401, 403):
+            raise JenkinsError(f"Jenkins authentication rejected (HTTP {status})")
+        if status == 404:
+            return
+        raise JenkinsError(f"Jenkins crumb request failed (HTTP {status})")
+
+    def proceed_empty(self, params: dict):
+        job_full_name = params["job_full_name"]
+        build_number = params["build_number"]
+        input_id = params["input_id"]
+        segments = job_full_name.split("/")
+        if not segments or any(
+            segment in ("", ".", "..") or not JENKINS_JOB_SEGMENT_RE.fullmatch(segment)
+            for segment in segments
+        ):
+            return False, "Invalid Jenkins job path"
+        job_path = "/job/" + "/job/".join(
+            urllib.parse.quote(segment, safe="") for segment in segments
+        )
+        path = (
+            f"{job_path}/{build_number}/input/"
+            f"{urllib.parse.quote(input_id, safe='')}/proceedEmpty"
+        )
+        status, body = self._request("POST", path, b"")
+        if status == 200:
+            return True, "Input aprobado"
+        if status in (401, 403):
+            return False, f"Jenkins rechazo autenticacion/permisos (HTTP {status})"
+        if status == 404:
+            return False, "Input de Jenkins no encontrado o aun no activo (HTTP 404)"
+        excerpt = _redact(body.strip())[:200]
+        message = f"Jenkins rechazo la aprobacion (HTTP {status})"
+        if excerpt:
+            message += f": {excerpt}"
+        return False, message
+
+
+def execute_jenkins_action(action_record: dict):
+    if not isinstance(action_record, dict):
+        return False, "Accion invalida"
+    if action_record.get("action") != "jenkins_input_proceed":
+        return False, "Accion no soportada"
+    user = current_setting("jenkins_api_user")
+    token = current_setting("jenkins_api_token")
+    if not user or not token:
+        return False, "Credenciales Jenkins no configuradas"
+    try:
+        params = validate_jenkins_proceed_params(action_record.get("params"))
+    except PayloadError:
+        return False, "Parametros de accion Jenkins invalidos"
+    try:
+        client = JenkinsClient(JENKINS_INTERNAL_URL, user, token, timeout=10.0)
+        client.fetch_crumb()
+        return client.proceed_empty(params)
+    except JenkinsError as exc:
+        return False, _redact(str(exc))[:300]
+    except Exception as exc:
+        return False, _redact(f"Jenkins request failed: {type(exc).__name__}")[:300]
+
+
+class CallbackPoller:
+    def __init__(
+        self,
+        actions: ActionStore,
+        executor=None,
+        api_call=None,
+        allowed_ids_provider=None,
+        clock=None,
+        offset_path=None,
+        poll_timeout=None,
+        initial_delay=None,
+        max_delay=None,
+        interactions=None,
+    ):
+        self.actions = actions
+        self.interactions = interactions
+        self.executor = executor or execute_jenkins_action
+        self.api_call = api_call or telegram_api_call
+        if allowed_ids_provider is None:
+            self._allowed_ids_provider = current_allowed_user_ids
+        elif callable(allowed_ids_provider):
+            self._allowed_ids_provider = allowed_ids_provider
+        else:
+            static_ids = {str(item) for item in allowed_ids_provider}
+            self._allowed_ids_provider = lambda: static_ids
+        self.clock = clock or time.time
+        self.offset_path = offset_path or TELEGRAM_OFFSET_PATH
+        self.poll_timeout = (
+            TELEGRAM_POLL_TIMEOUT if poll_timeout is None else max(0, int(poll_timeout))
+        )
+        self.initial_delay = (
+            RETRY_INITIAL_SECONDS if initial_delay is None else float(initial_delay)
+        )
+        self.max_delay = RETRY_MAX_SECONDS if max_delay is None else float(max_delay)
+        self.offset = _load_offset(self.offset_path)
+        self._state_lock = threading.Lock()
+        self.last_success_at = None
+        self.last_error = None
+        self._thread = None
+        self._stop = threading.Event()
+        self._wake = threading.Event()
+        self._last_delay = 0.0
+
+    def start(self) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._stop.clear()
+        self._thread = threading.Thread(
+            target=self._run,
+            name="notify-callback-poller",
+            daemon=True,
+        )
+        self._thread.start()
+        _log(f"callback poller started offset={self.offset}")
+
+    def stop(self, timeout: float = 5.0) -> None:
+        self._stop.set()
+        self._wake.set()
+        thread = self._thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout)
+
+    def wake(self) -> None:
+        self._wake.set()
+
+    def is_alive(self) -> bool:
+        return bool(self._thread is not None and self._thread.is_alive())
+
+    def snapshot(self):
+        with self._state_lock:
+            return self.last_success_at, self.last_error
+
+    def _record_success(self, now: float) -> None:
+        with self._state_lock:
+            self.last_success_at = now
+            self.last_error = None
+
+    def _record_error(self, error: str) -> None:
+        with self._state_lock:
+            self.last_error = error
+
+    def _backoff_delay(self) -> float:
+        delay = self.initial_delay * (2 ** max(0, min(int(self._last_delay), 10)))
+        return min(delay, self.max_delay)
+
+    def _answer(self, callback_id, text: str, show_alert: bool = False) -> None:
+        if not callback_id:
+            return
+        try:
+            self.api_call(
+                "answerCallbackQuery",
+                {
+                    "callback_query_id": callback_id,
+                    "text": str(text)[:200],
+                    "show_alert": bool(show_alert),
+                },
+                timeout=10,
+            )
+        except Exception as exc:
+            _log(
+                "answerCallbackQuery failed: "
+                + _redact(f"{type(exc).__name__}: {exc}")[:200]
+            )
+
+    def _edit_approved(self, record: dict, result_text: str) -> None:
+        chat_id = record.get("chat_id") or secret_value("TELEGRAM_CHAT_ID")
+        message_id = record.get("message_id")
+        if not chat_id or message_id is None:
+            return
+        suffix = f"✅ <b>Aprobado</b>: {esc(result_text)}"
+        base_text = record.get("message_text") or ""
+        text = f"{base_text}\n\n{suffix}" if base_text else suffix
+        try:
+            self.api_call(
+                "editMessageText",
+                {
+                    "chat_id": chat_id,
+                    "message_id": message_id,
+                    "text": text[:4000],
+                    "parse_mode": "HTML",
+                    "disable_web_page_preview": True,
+                    "reply_markup": {"inline_keyboard": []},
+                },
+                timeout=10,
+            )
+        except Exception as exc:
+            _log(
+                "editMessageText failed: "
+                + _redact(f"{type(exc).__name__}: {exc}")[:200]
+            )
+
+    def _handle_callback_query(self, cq: dict, now: float) -> None:
+        callback_id = cq.get("id")
+        if not callback_id:
+            return
+        from_data = cq.get("from") if isinstance(cq.get("from"), dict) else {}
+        user_id = str(from_data.get("id", ""))
+        if from_data.get("is_bot"):
+            self._answer(callback_id, "No autorizado", True)
+            return
+        try:
+            allowed_ids = set(str(item) for item in self._allowed_ids_provider())
+        except Exception:
+            allowed_ids = set()
+        if not allowed_ids or user_id not in allowed_ids:
+            _log("callback rejected: user not allowed")
+            self._answer(callback_id, "No autorizado", True)
+            return
+
+        data = cq.get("data")
+        if not isinstance(data, str):
+            self._answer(callback_id, "Accion invalida", True)
+            return
+
+        message = cq.get("message") if isinstance(cq.get("message"), dict) else {}
+        chat = message.get("chat") if isinstance(message.get("chat"), dict) else {}
+        chat_id = str(chat.get("id", ""))
+        message_id = message.get("message_id")
+        expected_chat_id = secret_value("TELEGRAM_CHAT_ID")
+        if not expected_chat_id or chat_id != str(expected_chat_id):
+            _log("callback rejected: chat mismatch")
+            self._answer(callback_id, "No autorizado", True)
+            return
+
+        interaction_match = INTERACTION_CALLBACK_RE.fullmatch(data)
+        if interaction_match:
+            self._handle_interaction_callback(
+                interaction_match.group(1), callback_id, user_id, message_id, now
+            )
+            return
+
+        match = CALLBACK_DATA_RE.fullmatch(data)
+        if not match:
+            self._answer(callback_id, "Accion invalida", True)
+            return
+        action_id = match.group(1)
+        if self.actions is None:
+            self._answer(callback_id, "Accion no disponible", True)
+            return
+
+        record, outcome = self.actions.claim(action_id, user_id, message_id, now)
+        if outcome == "unknown":
+            self._answer(callback_id, "Accion desconocida o expirada", True)
+            return
+        if outcome == "expired":
+            self._answer(callback_id, "Accion expirada", True)
+            return
+        if outcome == "done":
+            self._answer(callback_id, "Accion ya procesada", False)
+            return
+        if outcome == "executing":
+            self._answer(callback_id, "Accion en proceso", False)
+            return
+        if outcome != "claimed":
+            self._answer(callback_id, "Accion no disponible", True)
+            return
+
+        try:
+            ok, result = self.executor(record)
+        except Exception as exc:
+            ok = False
+            result = _redact(f"{type(exc).__name__}: {exc}")[:300]
+        if not isinstance(ok, bool):
+            ok = bool(ok)
+        result_text = _redact(str(result))[:300]
+        params = record.get("params") if isinstance(record.get("params"), dict) else {}
+        job_name = str(params.get("job_full_name", ""))
+        build_number = params.get("build_number", "")
+        if ok:
+            self.actions.mark_done(action_id, result_text, now)
+            self._edit_approved(record, result_text)
+            _log(
+                f"approval succeeded action={action_id} job={job_name} "
+                f"build={build_number} result={result_text}"
+            )
+            self._answer(callback_id, "✅ " + result_text[:180], False)
+        else:
+            self.actions.mark_failed(action_id, result_text, now)
+            _log(
+                f"approval failed action={action_id} job={job_name} "
+                f"build={build_number} error={result_text}"
+            )
+            self._answer(callback_id, "❌ " + result_text[:180], True)
+
+    def _edit_interaction_answered(self, interaction: dict, suffix: str) -> None:
+        if not isinstance(interaction, dict):
+            return
+        chat_id = interaction.get("chat_id") or secret_value("TELEGRAM_CHAT_ID")
+        message_id = interaction.get("message_id")
+        if not chat_id or message_id is None:
+            return
+        base_text = interaction.get("message_text") or ""
+        text = f"{base_text}\n\n{suffix}" if base_text else suffix
+        try:
+            self.api_call(
+                "editMessageText",
+                {
+                    "chat_id": chat_id,
+                    "message_id": message_id,
+                    "text": text[:4000],
+                    "parse_mode": "HTML",
+                    "disable_web_page_preview": True,
+                    "reply_markup": {"inline_keyboard": []},
+                },
+                timeout=10,
+            )
+        except Exception as exc:
+            _log(
+                "editMessageText failed: "
+                + _redact(f"{type(exc).__name__}: {exc}")[:200]
+            )
+
+    def _handle_interaction_callback(
+        self, token: str, callback_id, user_id: str, message_id, now: float
+    ) -> None:
+        if self.interactions is None:
+            self._answer(callback_id, "Interacciones no disponibles", True)
+            return
+        event, reason, interaction = self.interactions.submit_choice_response(token, user_id, now)
+        if reason == "ok":
+            label = event.get("option_label") or event.get("option_id") if event else ""
+            self._edit_interaction_answered(
+                interaction, f"✅ <b>Respuesta:</b> {esc(label)}"
+            )
+            _log(
+                f"interaction answered request_id={interaction.get('request_id', '')} "
+                "kind=choice"
+            )
+            self._answer(callback_id, "✅ Respuesta recibida", False)
+            return
+        if reason == "answered":
+            self._answer(callback_id, "Esta solicitud ya fue respondida", False)
+            return
+        if reason == "expired":
+            self._answer(callback_id, "Esta solicitud expiro", True)
+            return
+        if reason == "cancelled":
+            self._answer(callback_id, "Esta solicitud fue cancelada", True)
+            return
+        if reason == "unknown":
+            self._answer(callback_id, "Accion desconocida o expirada", True)
+            return
+        self._answer(callback_id, "Accion no disponible", True)
+
+    def _handle_message(self, message: dict, now: float) -> bool:
+        if self.interactions is None:
+            return False
+        from_data = message.get("from") if isinstance(message.get("from"), dict) else {}
+        if from_data.get("is_bot"):
+            return False
+        user_id = str(from_data.get("id", ""))
+        try:
+            allowed_ids = set(str(item) for item in self._allowed_ids_provider())
+        except Exception:
+            allowed_ids = set()
+        if not allowed_ids or user_id not in allowed_ids:
+            return False
+        chat = message.get("chat") if isinstance(message.get("chat"), dict) else {}
+        chat_id = str(chat.get("id", ""))
+        expected_chat_id = secret_value("TELEGRAM_CHAT_ID")
+        if not expected_chat_id or chat_id != str(expected_chat_id):
+            return False
+        text = message.get("text")
+        if not isinstance(text, str) or not text.strip():
+            return False
+        reply_to = message.get("reply_to_message")
+        if not isinstance(reply_to, dict):
+            return False
+        reply_to_id = reply_to.get("message_id")
+        if not isinstance(reply_to_id, int) or isinstance(reply_to_id, bool):
+            return False
+        request_id = self.interactions.resolve_reply_prompt(chat_id, reply_to_id)
+        if not request_id:
+            return False
+        event, reason, interaction = self.interactions.submit_text_response(
+            request_id, text, user_id, now
+        )
+        if reason == "ok":
+            self._edit_interaction_answered(interaction, "✅ <b>Respuesta recibida</b>")
+            _log(f"interaction answered request_id={request_id} kind=text")
+            return True
+        _log(f"interaction reply rejected request_id={request_id} reason={reason}")
+        return False
+
+    def poll_once(self, timeout=None, now=None) -> int:
+        poll_timeout = self.poll_timeout if timeout is None else max(0, int(timeout))
+        now_f = self.clock() if now is None else float(now)
+        result = self.api_call(
+            "getUpdates",
+            {
+                "offset": self.offset,
+                "timeout": poll_timeout,
+                "allowed_updates": ["callback_query", "message"],
+            },
+            timeout=max(5, poll_timeout + 10),
+        )
+        updates = result if isinstance(result, list) else []
+        handled = 0
+        for update in updates:
+            if not isinstance(update, dict):
+                continue
+            callback_query = update.get("callback_query")
+            if isinstance(callback_query, dict):
+                try:
+                    self._handle_callback_query(callback_query, now_f)
+                except Exception as exc:
+                    _log(
+                        "callback handler error: "
+                        + _redact(f"{type(exc).__name__}: {exc}")[:200]
+                    )
+                handled += 1
+            message = update.get("message")
+            if isinstance(message, dict):
+                try:
+                    if self._handle_message(message, now_f):
+                        handled += 1
+                except Exception as exc:
+                    _log(
+                        "message handler error: "
+                        + _redact(f"{type(exc).__name__}: {exc}")[:200]
+                    )
+            update_id = update.get("update_id")
+            if isinstance(update_id, int) and not isinstance(update_id, bool):
+                next_offset = update_id + 1
+                if next_offset > self.offset:
+                    self.offset = next_offset
+                    try:
+                        _save_offset(self.offset_path, self.offset)
+                    except OSError as exc:
+                        _log(
+                            "failed to persist telegram offset: "
+                            + type(exc).__name__
+                        )
+        try:
+            self.actions.prune(now_f)
+        except Exception:
+            pass
+        if self.interactions is not None:
+            try:
+                self.interactions.expire_interactions(now_f)
+                self.interactions.prune(now_f)
+            except Exception:
+                pass
+        self._record_success(now_f)
+        return handled
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            try:
+                self.poll_once(timeout=self.poll_timeout)
+                self._last_delay = 0.0
+                continue
+            except Exception as exc:
+                error_text = _redact(f"{type(exc).__name__}: {exc}")[:300]
+                self._record_error(error_text)
+                delay = self._backoff_delay()
+                if delay < 0.05:
+                    delay = 0.05
+                self._last_delay = min(self._last_delay + 1, 60)
+                _log(
+                    f"callback poller failed next_retry_in={delay:g}s error={error_text}"
+                )
+                self._wake.wait(delay)
+                self._wake.clear()
+                if self._stop.is_set():
+                    break
+
+
 QUEUE = None
 WORKER = None
 _init_lock = threading.RLock()
+
+
+def get_secrets() -> SecretManager:
+    global SECRETS
+    if SECRETS is None:
+        with _init_lock:
+            if SECRETS is None:
+                SECRETS = SecretManager(
+                    refresh_interval=_env_int("INFISICAL_REFRESH_SECONDS", 300)
+                )
+    return SECRETS
+
+
+def get_interactions() -> InteractionStore:
+    global INTERACTIONS
+    if INTERACTIONS is None:
+        with _init_lock:
+            if INTERACTIONS is None:
+                INTERACTIONS = InteractionStore(INTERACTIONS_DB)
+    return INTERACTIONS
+
+
+def get_actions() -> ActionStore:
+    global ACTIONS
+    if ACTIONS is None:
+        with _init_lock:
+            if ACTIONS is None:
+                ACTIONS = ActionStore(ACTIONS_DIR)
+    return ACTIONS
 
 
 def get_queue() -> MessageQueue:
@@ -727,8 +2101,21 @@ def get_worker() -> RetryWorker:
     if WORKER is None:
         with _init_lock:
             if WORKER is None:
-                WORKER = RetryWorker(get_queue())
+                WORKER = RetryWorker(
+                    get_queue(),
+                    actions=ACTIONS,
+                    interactions=INTERACTIONS,
+                )
     return WORKER
+
+
+def get_poller() -> CallbackPoller:
+    global POLLER
+    if POLLER is None:
+        with _init_lock:
+            if POLLER is None:
+                POLLER = CallbackPoller(get_actions(), interactions=get_interactions())
+    return POLLER
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -746,18 +2133,20 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(raw)
 
     def _authorized(self, parsed) -> bool:
-        if not SHARED_SECRET:
-            return True
+        shared = secret_value("TELEGRAM_WEBHOOK_SHARED_SECRET")
+        if not shared:
+            return False
         qs = urllib.parse.parse_qs(parsed.query)
         token = self.headers.get("X-Webhook-Token") or (qs.get("token", [""])[0])
-        return hmac.compare_digest(token or "", SHARED_SECRET)
+        return hmac.compare_digest(token or "", shared)
 
     def _header_authorized(self) -> bool:
         # Header only (never a query string, which proxies may log). Fails closed if unset.
-        if not SHARED_SECRET:
+        shared = secret_value("TELEGRAM_WEBHOOK_SHARED_SECRET")
+        if not shared:
             return False
         token = self.headers.get("X-Webhook-Token") or ""
-        return hmac.compare_digest(token.encode("utf-8"), SHARED_SECRET.encode("utf-8"))
+        return hmac.compare_digest(token.encode("utf-8"), shared.encode("utf-8"))
 
     def _reject_ro_write(self) -> bool:
         path = urllib.parse.urlparse(self.path).path
@@ -772,6 +2161,24 @@ class Handler(BaseHTTPRequestHandler):
             w = get_worker()
             depth, oldest = q.stats(now=w.clock())
             last_success_at, last_error = w.snapshot()
+            poller = POLLER
+            if poller is not None:
+                poller_last_success_at, poller_last_error = poller.snapshot()
+                poller_alive = poller.is_alive()
+            else:
+                poller_last_success_at, poller_last_error = None, None
+                poller_alive = False
+            pending_actions = ACTIONS.pending_count() if ACTIONS is not None else 0
+            pending_interactions = INTERACTIONS.open_count() if INTERACTIONS is not None else 0
+            if SECRETS is not None:
+                secrets_loaded, secrets_last_success_at, secrets_last_error = SECRETS.snapshot()
+            else:
+                secrets_loaded, secrets_last_success_at, secrets_last_error = False, None, None
+            approval_configured = bool(
+                current_setting("jenkins_api_user")
+                and current_setting("jenkins_api_token")
+            )
+            api_configured = bool(parse_api_tokens())
             body = {
                 "status": "ok",
                 "queue_depth": depth,
@@ -779,6 +2186,16 @@ class Handler(BaseHTTPRequestHandler):
                 "last_success_at": last_success_at,
                 "last_error": _redact(last_error) if last_error else None,
                 "worker_alive": w.is_alive(),
+                "poller_alive": poller_alive,
+                "poller_last_success_at": poller_last_success_at,
+                "poller_last_error": _redact(poller_last_error) if poller_last_error else None,
+                "approval_configured": approval_configured,
+                "api_configured": api_configured,
+                "pending_actions": pending_actions,
+                "pending_interactions": pending_interactions,
+                "secrets_loaded": bool(secrets_loaded),
+                "secrets_last_success_at": secrets_last_success_at,
+                "secrets_last_error": _redact(secrets_last_error) if secrets_last_error else None,
             }
         except Exception as exc:
             body = {
@@ -788,12 +2205,358 @@ class Handler(BaseHTTPRequestHandler):
                 "last_success_at": None,
                 "last_error": _redact(type(exc).__name__),
                 "worker_alive": False,
+                "poller_alive": False,
+                "poller_last_success_at": None,
+                "poller_last_error": None,
+                "approval_configured": False,
+                "api_configured": False,
+                "pending_actions": 0,
+                "pending_interactions": 0,
+                "secrets_loaded": False,
+                "secrets_last_success_at": None,
+                "secrets_last_error": _redact(type(exc).__name__),
             }
         self._reply(200, body)
+
+    def _api_consumers(self):
+        header = self.headers.get("Authorization") or ""
+        if not header.startswith("Bearer "):
+            return None
+        token = header[7:].strip()
+        if not token:
+            return None
+        mapping = parse_api_tokens()
+        if not mapping:
+            return None
+        if "*" in mapping and hmac.compare_digest(token.encode("utf-8"), mapping["*"].encode("utf-8")):
+            return "*"
+        matches = {
+            consumer
+            for consumer, expected in mapping.items()
+            if consumer != "*"
+            and expected
+            and hmac.compare_digest(token.encode("utf-8"), expected.encode("utf-8"))
+        }
+        return matches or None
+
+    def _read_api_json(self):
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            self._reply(400, {"error": "invalid body"})
+            return None
+        if length < 0 or length > 262144:
+            self._reply(400, {"error": "invalid body"})
+            return None
+        raw = self.rfile.read(length) if length > 0 else b""
+        if not raw:
+            return {}
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except Exception:
+            self._reply(400, {"error": "invalid json"})
+            return None
+        if not isinstance(data, dict):
+            self._reply(400, {"error": "invalid body"})
+            return None
+        return data
+
+    def _drain_api_body(self):
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            length = 0
+        if 0 < length <= 262144:
+            self.rfile.read(length)
+
+    def _api_create_interaction(self):
+        consumers = self._api_consumers()
+        if consumers is None:
+            self._drain_api_body()
+            self._reply(401, {"error": "unauthorized"})
+            return
+        body = self._read_api_json()
+        if body is None:
+            return
+        consumer = body.get("consumer")
+        if not isinstance(consumer, str) or not INTERACTION_CONSUMER_RE.fullmatch(consumer):
+            self._reply(400, {"error": "invalid consumer"})
+            return
+        if consumers != "*" and consumer not in consumers:
+            self._reply(403, {"error": "forbidden"})
+            return
+        chat_id = secret_value("TELEGRAM_CHAT_ID")
+        if not secret_value("TELEGRAM_BOT_TOKEN") or not chat_id:
+            self._reply(503, {"error": "telegram not configured"})
+            return
+        try:
+            text, url_buttons = _render_interaction_message(body.get("message"))
+            spec = validate_interaction_response(body.get("response"))
+        except PayloadError as exc:
+            self._reply(400, {"error": str(exc)})
+            return
+        request_id = body.get("request_id") or self.headers.get("Idempotency-Key")
+        if not request_id:
+            request_id = uuid.uuid4().hex
+        if not isinstance(request_id, str) or not INTERACTION_REQUEST_ID_RE.fullmatch(request_id):
+            self._reply(400, {"error": "invalid request_id"})
+            return
+        prompt = spec.get("prompt") or ""
+        if prompt:
+            text = (text + "\n" + esc(prompt))[:4000]
+        if spec["type"] == "text" and url_buttons:
+            links = "\n".join(
+                f'<a href="{esc(url)}">{esc(label)}</a>' for label, url in url_buttons
+            )
+            text = (text + "\n" + links)[:4000]
+        now = time.time()
+        expires_at = now + float(spec["ttl_seconds"])
+        store = get_interactions()
+        try:
+            record, created, tokens = store.create_interaction(
+                consumer,
+                request_id,
+                text,
+                spec,
+                chat_id,
+                now,
+                expires_at,
+            )
+        except InteractionConflict:
+            self._reply(409, {"error": "request_id owned by another consumer"})
+            return
+        except Exception as exc:
+            self._reply(503, {"error": "interaction store unavailable"})
+            return
+        if not created:
+            self._reply(200, {"ok": True, "created": False, "interaction": record})
+            return
+
+        if spec["type"] == "text":
+            reply_markup = {"force_reply": True, "selective": True}
+        elif spec["type"] == "choice":
+            rows = []
+            for option in spec.get("options") or []:
+                token = tokens.get(option["id"])
+                if not token:
+                    continue
+                rows.append([{
+                    "text": option["label"],
+                    "callback_data": f"ir1:{token}",
+                }])
+            for label, url in url_buttons:
+                rows.append([{"text": label, "url": url}])
+            reply_markup = {"inline_keyboard": rows} if rows else None
+        else:
+            rows = [[{"text": label, "url": url}] for label, url in url_buttons]
+            reply_markup = {"inline_keyboard": rows} if rows else None
+
+        try:
+            entry = get_queue().enqueue(
+                "/notify-api/v1/interactions",
+                text,
+                reply_markup=reply_markup,
+                interaction_id=request_id,
+            )
+        except QueueFull:
+            store.delete_interaction(request_id)
+            self._reply(503, {"ok": False, "error": "queue full"})
+            return
+        except Exception as exc:
+            store.delete_interaction(request_id)
+            self.log_message(
+                "ERROR interaction enqueue failed request_id=%s error=%s",
+                request_id,
+                _redact(f"{type(exc).__name__}: {exc}")[:200],
+            )
+            self._reply(503, {"ok": False, "error": "queue unavailable"})
+            return
+        try:
+            get_worker().wake()
+        except Exception:
+            pass
+        self.log_message(
+            "interaction queued request_id=%s consumer=%s type=%s text_len=%d",
+            request_id,
+            consumer,
+            spec["type"],
+            len(text),
+        )
+        self._reply(201, {
+            "ok": True,
+            "created": True,
+            "request_id": request_id,
+            "status": record["status"],
+            "interaction": record,
+            "queue_id": entry["id"],
+        })
+
+    def _api_cancel_interaction(self, request_id: str):
+        self._drain_api_body()
+        consumers = self._api_consumers()
+        if consumers is None:
+            self._reply(401, {"error": "unauthorized"})
+            return
+        store = get_interactions()
+        record = store.get_interaction(request_id, now=time.time())
+        if record is None:
+            self._reply(404, {"error": "not found"})
+            return
+        if consumers != "*" and record["consumer"] not in consumers:
+            self._reply(403, {"error": "forbidden"})
+            return
+        updated, result = store.cancel_interaction(request_id, record["consumer"], time.time())
+        if updated is None:
+            self._reply(404, {"error": "not found"})
+            return
+        if result in ("unknown",):
+            self._reply(404, {"error": "not found"})
+            return
+        self._reply(200, {"ok": True, "interaction": updated})
+        return
+
+    def _api_ack_response(self, response_id: str, action: str):
+        consumers = self._api_consumers()
+        if consumers is None:
+            self._drain_api_body()
+            self._reply(401, {"error": "unauthorized"})
+            return
+        body = self._read_api_json()
+        if body is None:
+            return
+        lease_token = body.get("lease_token")
+        if not isinstance(lease_token, str) or not lease_token:
+            self._reply(400, {"error": "lease_token required"})
+            return
+        store = get_interactions()
+        response = store.get_response(response_id)
+        if response is None:
+            self._reply(404, {"error": "not found"})
+            return
+        if consumers != "*" and response["consumer"] not in consumers:
+            self._reply(403, {"error": "forbidden"})
+            return
+        if action == "ack":
+            result = store.ack_response(
+                response_id, response["consumer"], lease_token, time.time()
+            )
+        else:
+            result = store.nack_response(
+                response_id, response["consumer"], lease_token, time.time()
+            )
+        if result in ("ok", "acknowledged"):
+            self._reply(200, {"ok": True, "response_id": response_id, "status": result})
+            return
+        if result == "unknown":
+            self._reply(404, {"error": "not found"})
+            return
+        if result == "forbidden":
+            self._reply(403, {"error": "forbidden"})
+            return
+        if result == "lease_mismatch":
+            self._reply(409, {"error": "lease mismatch"})
+            return
+        self._reply(409, {"error": result})
+
+    def _handle_notify_api_post(self, parsed) -> bool:
+        path = parsed.path
+        if path == "/notify-api/v1/interactions":
+            self._api_create_interaction()
+            return True
+        match = re.fullmatch(r"/notify-api/v1/interactions/([^/]+)/cancel", path)
+        if match:
+            self._api_cancel_interaction(urllib.parse.unquote(match.group(1)))
+            return True
+        match = re.fullmatch(r"/notify-api/v1/responses/([0-9a-f]{32})/(ack|nack)", path)
+        if match:
+            self._api_ack_response(match.group(1), match.group(2))
+            return True
+        self._drain_api_body()
+        self._reply(404, {"error": "not found"})
+        return True
+
+    def _handle_notify_api_get(self, parsed):
+        path = parsed.path
+        query = urllib.parse.parse_qs(parsed.query)
+        consumers = self._api_consumers()
+        if consumers is None:
+            self._reply(401, {"error": "unauthorized"})
+            return
+        if path == "/notify-api/v1/interactions":
+            consumer = (query.get("consumer") or [""])[0]
+            if not INTERACTION_CONSUMER_RE.fullmatch(consumer):
+                self._reply(400, {"error": "invalid consumer"})
+                return
+            if consumers != "*" and consumer not in consumers:
+                self._reply(403, {"error": "forbidden"})
+                return
+            state = (query.get("state") or ["open"])[0]
+            try:
+                limit = int((query.get("limit") or ["100"])[0])
+            except ValueError:
+                limit = 100
+            items = get_interactions().list_interactions(
+                consumer, state, limit, now=time.time()
+            )
+            self._reply(200, {"ok": True, "interactions": items})
+            return
+
+        match = re.fullmatch(r"/notify-api/v1/interactions/([^/]+)", path)
+        if match:
+            request_id = urllib.parse.unquote(match.group(1))
+            record = get_interactions().get_interaction(
+                request_id, include_responses=True, now=time.time()
+            )
+            if record is None:
+                self._reply(404, {"error": "not found"})
+                return
+            if consumers != "*" and record["consumer"] not in consumers:
+                self._reply(403, {"error": "forbidden"})
+                return
+            self._reply(200, {"ok": True, "interaction": record})
+            return
+
+        if path == "/notify-api/v1/responses/next":
+            consumer = (query.get("consumer") or [""])[0]
+            if not INTERACTION_CONSUMER_RE.fullmatch(consumer):
+                self._reply(400, {"error": "invalid consumer"})
+                return
+            if consumers != "*" and consumer not in consumers:
+                self._reply(403, {"error": "forbidden"})
+                return
+            try:
+                wait = max(0.0, min(float((query.get("wait") or ["0"])[0]), 30.0))
+            except ValueError:
+                wait = 0.0
+            try:
+                lease_seconds = max(5.0, min(float((query.get("lease_seconds") or ["60"])[0]), 3600.0))
+            except ValueError:
+                lease_seconds = 60.0
+            try:
+                limit = max(1, min(int((query.get("limit") or ["1"])[0]), 50))
+            except ValueError:
+                limit = 1
+            store = get_interactions()
+            deadline = time.time() + wait
+            events = []
+            while True:
+                events = store.claim_responses(
+                    consumer, lease_seconds, limit, time.time()
+                )
+                if events or time.time() >= deadline or wait <= 0:
+                    break
+                time.sleep(min(0.25, max(0.0, deadline - time.time())))
+            self._reply(200, {"ok": True, "responses": events})
+            return
+
+        self._reply(404, {"error": "not found"})
 
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
+        if path.startswith("/notify-api/v1/"):
+            self._handle_notify_api_get(parsed)
+            return
         if path == "/health":
             self._health()
             return
@@ -843,6 +2606,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         parsed = urllib.parse.urlparse(self.path)
         if parsed.path.startswith("/_ro/"):
+            self._drain_api_body()
             self._reply(405, {"error": "read-only endpoint"})
             return
 
@@ -850,7 +2614,11 @@ class Handler(BaseHTTPRequestHandler):
             self._deliver_plane_key()
             return
 
+        if parsed.path.startswith("/notify-api/v1/") and self._handle_notify_api_post(parsed):
+            return
+
         if not self._authorized(parsed):
+            self._drain_api_body()
             self._reply(401, {"error": "unauthorized"})
             return
 
@@ -862,25 +2630,62 @@ class Handler(BaseHTTPRequestHandler):
             data = {"message": raw.decode("utf-8", errors="replace")}
 
         route = parsed.path
+        if route not in KNOWN_WEBHOOK_ROUTES:
+            self._reply(404, {"error": "unknown route"})
+            return
         try:
-            text = render_message(route, data)
+            rendered = render_webhook(route, data)
         except Exception as exc:
             self.log_message("ERROR rendering notification: %s", _redact(exc))
             self._reply(400, {"error": "invalid payload"})
             return
-        if text is None:
-            self._reply(404, {"error": "unknown route"})
-            return
-        text = text[:4000]
+        text = rendered["text"]
 
+        created_action_ids = []
+        buttons = []
         try:
+            for spec in rendered["buttons"]:
+                if spec["type"] == "url":
+                    buttons.append({"text": spec["label"], "url": spec["url"]})
+                elif spec["type"] == "callback":
+                    action_record = get_actions().create(
+                        action=spec["action"],
+                        params=spec["params"],
+                        message_text=text,
+                    )
+                    action_id = action_record["id"]
+                    created_action_ids.append(action_id)
+                    buttons.append({
+                        "text": spec["label"],
+                        "callback_data": f"{CALLBACK_DATA_PREFIX}{action_id}",
+                    })
+            reply_markup = (
+                {"inline_keyboard": [[button] for button in buttons]}
+                if buttons
+                else None
+            )
             queue = get_queue()
-            entry = queue.enqueue(route, text)
+            entry = queue.enqueue(
+                route,
+                text,
+                reply_markup=reply_markup,
+                action_ids=created_action_ids or None,
+            )
         except QueueFull:
+            for action_id in created_action_ids:
+                try:
+                    get_actions().delete(action_id)
+                except Exception:
+                    pass
             self.log_message("ERROR queue full route=%s", route)
             self._reply(503, {"ok": False, "error": "queue full"})
             return
         except Exception as exc:
+            for action_id in created_action_ids:
+                try:
+                    get_actions().delete(action_id)
+                except Exception:
+                    pass
             self.log_message(
                 "ERROR enqueue failed route=%s error=%s",
                 route,
@@ -894,10 +2699,11 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             pass
         self.log_message(
-            "enqueued id=%s route=%s text_len=%d",
+            "enqueued id=%s route=%s text_len=%d buttons=%d",
             entry["id"],
             route,
             len(text),
+            len(buttons),
         )
         self._reply(200, {
             "ok": True,
@@ -908,6 +2714,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _deliver_plane_key(self):
         if not self._header_authorized():
+            self._drain_api_body()
             self._reply(401, {"error": "unauthorized"})
             return
         try:
@@ -950,8 +2757,17 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
+    _secrets = get_secrets()
+    if not _secrets.load_once():
+        _log("starting with empty secrets; background refresh will retry")
+    _secrets.start()
     _queue = get_queue()
+    _actions = get_actions()
+    _interactions = get_interactions()
     _worker = get_worker()
+    _poller = get_poller()
     _worker.start()
+    if TELEGRAM_POLLING_ENABLED:
+        _poller.start()
     print(f"[notify-router] listening on :{PORT}", flush=True)
     ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()

@@ -119,7 +119,7 @@ curl.exe -sI https://plane.kosmosys.work
 
 **Qué corre:** contenedor ligero (`devops-core-notify-router`, `python:3.12-alpine`, usuario no-root `10001`) dentro de `/opt/devops-core` en la red interna `devops` (`http://notify-router:8085`, **sin puertos expuestos al host ni a internet**).
 
-**Para qué sirve:** recibe webhooks internos de **Jenkins** (`/webhook/jenkins`), **Grafana** (`/webhook/grafana`), **Plane** (`/webhook/plane`) y pruebas (`/webhook/test`), valida el header `X-Webhook-Token` (o query `?token=...`) contra `WEBHOOK_SHARED_SECRET`, formatea la notificación y la encola de forma durable para Telegram con enlaces directos a tus servicios Tailscale.
+**Para qué sirve:** recibe webhooks internos de **Jenkins** (`/webhook/jenkins`), **Grafana** (`/webhook/grafana`), **Plane** (`/webhook/plane`) y pruebas (`/webhook/test`), valida el header `X-Webhook-Token` (o query `?token=...`) contra `TELEGRAM_WEBHOOK_SHARED_SECRET`, formatea la notificación y la encola de forma durable para Telegram con enlaces directos a tus servicios Tailscale. Para Jenkins admite además el sobre estructurado `homelab.notify/v1` con botones inline URL o botón callback **Proceed** para aprobar un `input` de Pipeline desde Telegram sin abrir puertos en `notify-router`. También expone la API `/notify-api/v1/` para que otros callers creen interacciones con botones, texto libre o solo notificación y consuman las respuestas por polling (claim/lease/ack), sin lógica de dominio dentro de `notify-router`.
 
 ### Cola durable y reintentos
 
@@ -130,6 +130,27 @@ curl.exe -sI https://plane.kosmosys.work
 - Un archivo de cola malformado o ilegible se registra en logs y se mueve a `/var/lib/notify-router/queue/corrupt/` sin tumbar al worker.
 - La cola está acotada (`NOTIFY_QUEUE_MAX`, por defecto `1000`) y los logs evitan imprimir tokens/chat IDs/secretos y el cuerpo de los mensajes.
 
+### Botones inline, callback Proceed y respuestas libres
+
+- Con `schema: "homelab.notify/v1"` `notify-router` renderiza `title`, `status`, `summary`, `fields` y `buttons` (máximo 8). Los botones `url` deben ser `https` y pertenecer a `NOTIFY_ALLOWED_URL_HOSTS`; los botones `callback` solo permiten la acción `jenkins_input_proceed` con `job_full_name`, `build_number` e `input_id` validados. Todo texto se escapa como HTML y los `callback_data` son opacos (`nr1:<uuid>`), nunca llevan tokens ni parámetros sensibles.
+- Los updates de Telegram se reciben con `getUpdates` por long-polling saliente de `notify-router` hacia `api.telegram.org` (`allowed_updates: callback_query, message`); no se publica ni abre ningún puerto. El poller valida que el chat sea `TELEGRAM_CHAT_ID`, que el usuario esté en `TELEGRAM_ALLOWED_USER_IDS` (si está vacío falla cerrado), y que la acción/solicitud exista, no haya expirado y sea de un solo uso.
+- Al pulsar **Proceed**, `notify-router` llama por la red interna `devops` a `POST $JENKINS_INTERNAL_URL/job/<job...>/<build>/input/<input_id>/proceedEmpty` con Basic auth y crumb CSRF de Jenkins. Solo aplica a `input` sin parámetros; `infra-destroy` (confirmación escribiendo el nombre) sigue siendo manual. En éxito edita el mensaje, quita el teclado y responde el callback; en fallo deja la acción reintentable y muestra un aviso.
+
+### API de interacciones para callers (`/notify-api/v1`)
+
+`notify-router` actúa como broker de interacción: el caller crea la solicitud, `notify-router` maneja Telegram y reintentos, y el caller consume la respuesta por polling. El caller conserva toda la lógica de dominio (por ejemplo, en Plane: texto del comentario, cambio de estado, asignación, permisos).
+
+- `POST /notify-api/v1/interactions` crea una interacción (`consumer`, `request_id` o `Idempotency-Key`, `message` con `title`/`summary`/`fields`/`buttons` URL, y `response`). Tipos de respuesta soportados: `none`, `choice` (botones inline con `options: [{id,label}]`) y `text` (ForceReply; el usuario responde citando el mensaje). Los formularios multi-campo quedan para una fase posterior.
+- `GET /notify-api/v1/interactions/{request_id}` devuelve estado (`queued`, `sent`, `waiting`, `answered`, `expired`, `cancelled`) y respuestas registradas; `GET /notify-api/v1/interactions?consumer=...&state=open` lista interacciones abiertas para conciliación/cron.
+- `GET /notify-api/v1/responses/next?consumer=...&wait=25&lease_seconds=60&limit=1` hace long-poll y reclama respuestas pendientes con un lease; `POST /notify-api/v1/responses/{response_id}/ack` y `/nack` confirman o liberan el lease. Entrega at-least-once: el caller debe ser idempotente por `response_id`.
+- `POST /notify-api/v1/interactions/{request_id}/cancel` cancela una interacción pendiente.
+- Autenticación de callers: `Authorization: Bearer <token>`. El secreto `NOTIFY_API_TOKENS` en Infisical es un JSON `{"consumer":"token"}` para aislar consumidores; `NOTIFY_API_TOKEN` permite un único token compartido como fallback. Sin token configurado la API falla cerrado (`401`).
+- La respuesta entregada contiene solo lo que hizo el usuario: `kind: "text"` + `text`, o `kind: "choice"` + `option_id`/`option_label`, más `request_id`, `consumer`, `user_id` y `received_at`. `notify-router` no indica al caller qué acción de dominio tomar.
+- Para `text`, `notify-router` guarda `(chat_id, message_id) -> request_id`; solo acepta respuestas citando ese mensaje (o vía ForceReply). Para `choice`, usa tokens opacos `ir1:<uuid>` en `callback_data`.
+- El estado de interacciones vive en SQLite `/var/lib/notify-router/interactions.db` (`0600`) dentro de `notify_router_state`; el offset de Telegram en `/var/lib/notify-router/telegram_offset` (`0600`); las acciones Jenkins en `/var/lib/notify-router/actions/` (`0600`, TTL `NOTIFY_ACTION_TTL_SECONDS`). No se persisten secretos.
+- Cliente stdlib de referencia: `compose/devops-core/notify-router/notify_client.py` (`NotifyClient`: `create_interaction`, `get_interaction`, `list_interactions`, `claim_next`, `ack`, `nack`, `process_once(handler)`, `serve(handler)`). El handler pertenece al caller y debe ser idempotente.
+- `Caddyfile` expone `https://plane.kosmosys.work/notify-api/*` hacia `notify-router:8085` solo desde `remote_ip 10.11.11.82` (`dev-agents`); el resto recibe `403`. Los contenedores de la red `devops` pueden llamar directo a `http://notify-router:8085/notify-api/v1/...`.
+
 **Variables de entorno opcionales:**
 
 | Variable | Default | Uso |
@@ -139,70 +160,84 @@ curl.exe -sI https://plane.kosmosys.work
 | `NOTIFY_RETRY_INITIAL_SECONDS` | `5` | Espera inicial del backoff exponencial |
 | `NOTIFY_RETRY_MAX_SECONDS` | `300` | Tope del backoff |
 | `TELEGRAM_API_BASE_URL` | `https://api.telegram.org` | Base de la API de Telegram (tests/servidor falso) |
+| `JENKINS_INTERNAL_URL` | `http://jenkins:8080` | URL interna de Jenkins para aprobar inputs |
+| `TELEGRAM_POLLING_ENABLED` | `1` | Activa el poller saliente de callbacks |
+| `TELEGRAM_POLL_TIMEOUT_SECONDS` | `25` | Timeout de long-polling de `getUpdates` |
+| `NOTIFY_ACTION_TTL_SECONDS` | `172800` | Expiración de botones callback (48 h) |
+| `NOTIFY_ALLOWED_URL_HOSTS` | `jenkins.kosmosys.work,grafana.kosmosys.work,plane.kosmosys.work` | Hosts permitidos para botones URL |
+| `NOTIFY_STATE_DIR` / `NOTIFY_ACTIONS_DIR` / `NOTIFY_INTERACTIONS_DB` / `TELEGRAM_OFFSET_PATH` | `/var/lib/notify-router` y derivados | Overrides de rutas de estado (tests) |
+| `INFISICAL_DOMAIN` | `https://infisical.kosmosys.work` | Dominio de Infisical |
+| `INFISICAL_PROJECT_ID` | `2865228d-f2a2-4261-b6e7-cbce50edaeae` | Proyecto `platform-notifications` |
+| `INFISICAL_ENV` / `INFISICAL_SECRET_PATH` | `prod` / `/` | Entorno y ruta de secretos |
+| `INFISICAL_CLIENT_ID` / `INFISICAL_CLIENT_SECRET` | sin default | Bootstrap de la identidad de máquina `notify-router` (Universal Auth) |
+| `INFISICAL_REFRESH_SECONDS` | `300` | Frecuencia de refresco de secretos en memoria (y reintento con backoff si falla) |
 
-`GET /health` mantiene `status: "ok"` y agrega `queue_depth`, `queue_oldest_age_seconds`, `last_success_at` (epoch seconds o `null`), `last_error` (redactado o `null`) y `worker_alive`. Nunca incluye secretos.
+`GET /health` mantiene `status: "ok"` y agrega `queue_depth`, `queue_oldest_age_seconds`, `last_success_at`, `last_error`, `worker_alive`, `poller_alive`, `poller_last_success_at`, `poller_last_error`, `approval_configured`, `api_configured`, `pending_actions`, `pending_interactions`, `secrets_loaded`, `secrets_last_success_at` y `secrets_last_error`. Nunca incluye secretos.
 
 **Secretos (fuente de verdad en Infisical):**
 - Proyecto **`platform-notifications`** (`2865228d-f2a2-4261-b6e7-cbce50edaeae`, entorno `prod`) con:
   - `TELEGRAM_BOT_TOKEN`
   - `TELEGRAM_CHAT_ID`
-  - `WEBHOOK_SHARED_SECRET`
-- La identidad de máquina **`jenkins-infra`** tiene rol **`Viewer`** en `platform-notifications` para que Jenkins lea `WEBHOOK_SHARED_SECRET` en memoria sin duplicar secretos en Jenkins.
-- En `devops-core`, las 3 variables viven localmente en `/opt/devops-core/.env.notify-router` (`chmod 600`, fuera de Git).
+  - `TELEGRAM_WEBHOOK_SHARED_SECRET`
+  - `JENKINS_API_USER` (usuario Jenkins dedicado o autorizado para aprobar inputs)
+  - `JENKINS_API_TOKEN` (API token Jenkins asociado)
+  - `TELEGRAM_ALLOWED_USER_IDS` (IDs numéricos de Telegram separados por coma; sin valor, callbacks/respuestas se rechazan)
+  - `NOTIFY_API_TOKENS` (JSON `{"consumer":"token"}` para la API de interacciones; opcional `NOTIFY_API_TOKEN` compartido como fallback)
+- Identidades de máquina en Infisical:
+  - **`jenkins-infra`** (`Viewer` en `platform-notifications`): Jenkins lee `TELEGRAM_WEBHOOK_SHARED_SECRET` en memoria para publicar webhooks.
+  - **`notify-router`** (dedicada, `Viewer` en `platform-notifications`): `notify-router` autentica con Universal Auth y obtiene los secretos al arrancar y cada `INFISICAL_REFRESH_SECONDS`, manteniéndolos **solo en memoria** (sin archivo de config, sin copia en `.env.notify-router`).
+- En `devops-core`, `/opt/devops-core/.env.notify-router` (`chmod 600`, fuera de Git) solo contiene el bootstrap `INFISICAL_CLIENT_ID`/`INFISICAL_CLIENT_SECRET` (y opcionalmente `INFISICAL_PROJECT_ID`, `INFISICAL_DOMAIN`, etc.) más `TZ` de Compose. No debe contener `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, `TELEGRAM_WEBHOOK_SHARED_SECRET`, `JENKINS_API_TOKEN` ni `PLANE_API_KEY`.
 
-### Despliegue y verificación ejecutada
+### Despliegue y verificación
+
+Antes del despliegue, en Infisical crear la identidad de máquina `notify-router` con Universal Auth y rol `Viewer` en `platform-notifications/prod`; en `devops-core` dejar en `/opt/devops-core/.env.notify-router` (`0600`) solo `INFISICAL_CLIENT_ID` y `INFISICAL_CLIENT_SECRET` (más variables no secretas opcionales). El script versionado `notify-router/install-infisical-credentials.sh` instala ese bootstrap de forma atómica, conserva las variables no secretas y elimina copias locales de secretos de runtime. Retirar del archivo local `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, `TELEGRAM_WEBHOOK_SHARED_SECRET` y cualquier token Jenkins: se leen de Infisical en memoria.
 
 ```powershell
 cd E:\homelab\homelab-infra
-scp -r compose\devops-core\compose.yaml compose\devops-core\notify-router ops@100.83.196.69:/opt/devops-core/
+scp compose\devops-core\Caddyfile ops@100.83.196.69:/opt/devops-core/
+scp -r compose\devops-core\notify-router ops@100.83.196.69:/opt/devops-core/
 ```
 
 En `devops-core` (`ssh ops@100.83.196.69`):
 
 ```bash
+sudo bash /opt/devops-core/notify-router/install-infisical-credentials.sh
 cd /opt/devops-core
-docker compose up -d --build notify-router
-# Prueba directa: autentica y encola (no espera al envío a Telegram; devuelve queued=true e id):
-docker exec -i notify-router python3 - <<'PY'
-import os, urllib.request
-req = urllib.request.Request(
-    "http://127.0.0.1:8085/webhook/test",
-    data=b'{"message":"notify-router is live on devops-core"}',
-    headers={"Content-Type": "application/json", "X-Webhook-Token": os.environ["WEBHOOK_SHARED_SECRET"]},
-)
-print(urllib.request.urlopen(req, timeout=10).read().decode())
-PY
+docker compose up -d --build --force-recreate notify-router
+docker exec devops-caddy caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile
 ```
 
 ### Verificación manual después del despliegue
 
 ```bash
-# 1. Salud y estado de cola/worker (sin secretos):
+# 1. Salud: debe mostrar secrets_loaded=true, poller_alive=true,
+#    approval_configured=true, api_configured=true (si NOTIFY_API_TOKENS esta cargado):
 docker exec notify-router python3 - <<'PY'
 import urllib.request
 print(urllib.request.urlopen("http://127.0.0.1:8085/health", timeout=5).read().decode())
 PY
 
-# 2. Ver la cola persistente y logs de arranque/entrega:
-docker exec notify-router ls -la /var/lib/notify-router/queue
+# 2. Ver estado persistente (sin archivos de secretos) y logs:
+docker exec notify-router ls -la /var/lib/notify-router/queue /var/lib/notify-router/actions
+docker exec notify-router ls -la /var/lib/notify-router/interactions.db /var/lib/notify-router/telegram_offset
 docker logs --tail 50 notify-router
 
-# 3. Reiniciar el contenedor y confirmar que los pendientes siguen en /health
-#    (queue_depth no se pierde y el log muestra "worker started pending=N"):
+# 3. Reiniciar el contenedor: debe recargar secretos desde Infisical y conservar
+#    cola, interacciones y offset (el log muestra "worker started pending=N"):
 docker restart notify-router
 docker exec notify-router python3 -c 'import urllib.request; print(urllib.request.urlopen("http://127.0.0.1:8085/health", timeout=5).read().decode())'
 ```
 
-- **Verificación controlada sin Telegram real:** desde el repo local, correr los tests unitarios (usan directorios temporales, sender falso y un servidor HTTP falso local; no requieren red ni credenciales reales):
+- **Verificación controlada sin Telegram real:** desde el repo local, correr los tests unitarios (usan directorios temporales, sender falso y servidores HTTP falsos locales de Telegram, Jenkins e Infisical; no requieren red ni credenciales reales):
   ```bash
-  python3 -m py_compile compose/devops-core/notify-router/app.py compose/devops-core/notify-router/test_app.py
+  python3 -m py_compile compose/devops-core/notify-router/app.py compose/devops-core/notify-router/notify_secrets.py compose/devops-core/notify-router/interaction_store.py compose/devops-core/notify-router/notify_client.py compose/devops-core/notify-router/test_app.py
   python3 -m unittest discover -s compose/devops-core/notify-router -p "test_*.py" -v
   ```
-- **Prueba real opcional:** el `POST /webhook/test` de arriba encola un mensaje real a Telegram; revisar `queue_depth` en `/health` y el log `delivered id=...`. Para probar reintentos manualmente sin Telegram real, usar `TELEGRAM_API_BASE_URL` apuntando a un servidor falso local en una ejecución de pruebas/desarrollo de `app.py` con `NOTIFY_QUEUE_DIR` temporal.
+- **Prueba real opcional:** publicar un `POST /webhook/test` con `X-Webhook-Token` (secreto en Infisical `platform-notifications/prod`) o ejecutar un pipeline con gate `input id: 'approve'` y pulsar **Proceed** en Telegram; para el flujo Plane, un caller con token de `NOTIFY_API_TOKENS` llama `/notify-api/v1/interactions` y consume respuestas con `/notify-api/v1/responses/next` + `ack` (o usando `notify_client.py`). Para pruebas sin Telegram real usar `TELEGRAM_API_BASE_URL` apuntando a un servidor falso local y estado temporal.
 
 ### Integraciones verificadas en vivo
 
-- **Grafana (`https://grafana.kosmosys.work`)**: Contact point **`Telegram (notify-router)`** (tipo **Webhook**, URL `http://notify-router:8085/webhook/grafana?token=<WEBHOOK_SHARED_SECRET>`) asignado como política por defecto en **Notification policies**. Alerta de prueba recibida en móvil.
+- **Grafana (`https://grafana.kosmosys.work`)**: Contact point **`Telegram (notify-router)`** (tipo **Webhook**, URL `http://notify-router:8085/webhook/grafana?token=<TELEGRAM_WEBHOOK_SHARED_SECRET>`) asignado como política por defecto en **Notification policies**. Alerta de prueba recibida en móvil.
 - **Jenkins (`https://jenkins.kosmosys.work`)**: vía `vars/notifyTelegram.groovy` en `homelab/homelab-pipelines` (envía alertas en `Approve Apply`, `Apply Success` y `Failure`).
 
 ---
@@ -424,8 +459,8 @@ No se creo ningun proyecto ni pagina de prueba.
 - La key nunca aparece en respuestas ni en logs.
 
 **Entrega automática de `PLANE_API_KEY`:**
-- `PLANE_API_KEY` vive en Infisical `platform-infra`/`prod`. `/opt/devops-core/.env.notify-router` solo tiene `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` y `WEBHOOK_SHARED_SECRET`, copiados a mano desde `platform-notifications`; `init-and-up.sh` no lo genera ni lo lee desde Infisical.
-- Para no copiar la key a mano, Jenkins la entrega en cada ejecución aprobada de `infra-scaffold` (etapa `Deliver Plane read-only key to notify-router`, en `homelab-pipelines`): lee `PLANE_API_KEY` con `withInfisical` (`platform-infra`/`prod`) y la envía con `POST http://notify-router:8085/internal/plane-key` por la red interna `devops`, autenticado con `WEBHOOK_SHARED_SECRET` (`platform-notifications`/`prod`) en el header `X-Webhook-Token`. El header va en un archivo de configuración de curl `0600`, no en la línea de comandos.
+- `PLANE_API_KEY` vive en Infisical `platform-infra`/`prod`. `/opt/devops-core/.env.notify-router` solo tiene el bootstrap de la identidad de maquina `notify-router` (`INFISICAL_CLIENT_ID`/`INFISICAL_CLIENT_SECRET`); el resto de secretos se leen de Infisical `platform-notifications/prod` en memoria. `init-and-up.sh` no lo genera ni lo lee desde Infisical.
+- Para no copiar la key a mano, Jenkins la entrega en cada ejecución aprobada de `infra-scaffold` (etapa `Deliver Plane read-only key to notify-router`, en `homelab-pipelines`): lee `PLANE_API_KEY` con `withInfisical` (`platform-infra`/`prod`) y la envía con `POST http://notify-router:8085/internal/plane-key` por la red interna `devops`, autenticado con `TELEGRAM_WEBHOOK_SHARED_SECRET` (`platform-notifications`/`prod`) en el header `X-Webhook-Token`. El header va en un archivo de configuración de curl `0600`, no en la línea de comandos.
 - `notify-router` guarda la key en `/var/lib/notify-router/plane_api_key` (`0600`, usuario `notify`) dentro del volumen `notify_router_state`, y la carga al arrancar. Así sobrevive a reinicios y recreaciones del contenedor.
 - Si la entrega falla, `infra-scaffold` solo avisa y sigue; el proxy responde `503` hasta una entrega exitosa.
 - Hasta la primera ejecución aprobada de `infra-scaffold` después de desplegar este cambio, `/_ro/health` responde `503` (`PLANE_API_KEY not configured on devops-core`). No hay paso manual.
