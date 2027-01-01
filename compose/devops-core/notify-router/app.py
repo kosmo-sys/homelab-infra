@@ -10,6 +10,8 @@ Routes:
   GET  /_ro/workspaces/<ws>/projects/<project_uuid>/issues/<issue_uuid>/comments/
   POST /internal/plane-key      (internal devops network only; delivers PLANE_API_KEY from Jenkins)
   POST /plane-broker/v1/ci-alert/comment  (policy-controlled Plane comments for agents/CI-Fast)
+  POST /plane-broker/v1/tickets/ensure    (agent ticket lookup/create in the project's Plane project)
+  POST /plane-broker/v1/tickets/start     (agent ticket claim: unstarted -> In Progress)
   GET  /notify-api/v1/interactions
   GET  /notify-api/v1/interactions/<request_id>
   GET  /notify-api/v1/events
@@ -122,7 +124,14 @@ PLANE_KEY_RE = re.compile(r"^[!-~]{16,200}$")
 PLANE_REF_RE = re.compile(r"^[A-Z0-9]{2,12}-[0-9]{1,8}$")
 PLANE_BROKER_EVENT_ID_RE = re.compile(r"^[A-Za-z0-9_.:@/-]{1,180}$")
 PLANE_BROKER_AGENT_RE = re.compile(r"^[A-Za-z0-9_.@/-]{1,80}$")
-PLANE_BROKER_PATH = "/plane-broker/v1/ci-alert/comment"
+PLANE_UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+PLANE_BROKER_COMMENT_PATH = "/plane-broker/v1/ci-alert/comment"
+PLANE_BROKER_PATH = PLANE_BROKER_COMMENT_PATH
+PLANE_BROKER_TICKET_ENSURE_PATH = "/plane-broker/v1/tickets/ensure"
+PLANE_BROKER_TICKET_START_PATH = "/plane-broker/v1/tickets/start"
+PLANE_TICKET_TITLE_MAX = 200
+PLANE_TICKET_DESCRIPTION_MAX = 2000
+PLANE_BROKER_TICKET_LOCK = threading.Lock()
 PLANE_BROKER_EVENTS = {
     "claimed": "agent",
     "released": "agent",
@@ -638,6 +647,291 @@ def _plane_broker_post_comments(event: str, data: dict, role: str):
         "errors": errors,
     }
     return (200 if not errors else 502), body
+
+
+class PlaneBrokerError(Exception):
+    def __init__(self, status: int, message: str):
+        super().__init__(message)
+        self.status = status
+        self.message = message
+
+
+def _plane_results(body):
+    if isinstance(body, list):
+        return [item for item in body if isinstance(item, dict)]
+    if isinstance(body, dict):
+        rows = body.get("results")
+        if isinstance(rows, list):
+            return [item for item in rows if isinstance(item, dict)]
+        if body.get("id"):
+            return [body]
+    return []
+
+
+def _plane_project_identifier(project_id: str) -> str:
+    ws = urllib.parse.quote(PLANE_WORKSPACE, safe="")
+    pid = urllib.parse.quote(project_id, safe="")
+    st, body = plane_request("GET", f"/api/v1/workspaces/{ws}/projects/{pid}/")
+    if st == 200 and isinstance(body, dict):
+        identifier = str(body.get("identifier") or "").strip()
+        if identifier:
+            return identifier
+    if st not in (200, 404):
+        raise PlaneBrokerError(502, f"plane project lookup HTTP {st}")
+    st, body = plane_request("GET", f"/api/v1/workspaces/{ws}/projects/?per_page=100")
+    if st != 200:
+        raise PlaneBrokerError(502, f"plane projects HTTP {st}")
+    for item in _plane_results(body):
+        if str(item.get("id") or "").strip() == project_id:
+            identifier = str(item.get("identifier") or "").strip()
+            if identifier:
+                return identifier
+            raise PlaneBrokerError(502, "plane project missing identifier")
+    raise PlaneBrokerError(404, "plane project not found")
+
+
+def _plane_project_states(project_id: str):
+    ws = urllib.parse.quote(PLANE_WORKSPACE, safe="")
+    pid = urllib.parse.quote(project_id, safe="")
+    st, body = plane_request("GET", f"/api/v1/workspaces/{ws}/projects/{pid}/states/")
+    if st != 200:
+        raise PlaneBrokerError(502, f"plane states HTTP {st}")
+    return _plane_results(body)
+
+
+def _plane_state_group(issue: dict, states) -> str:
+    issue = issue if isinstance(issue, dict) else {}
+    field = issue.get("state")
+    if isinstance(field, dict):
+        group = str(field.get("group") or "").strip().lower()
+        if group:
+            return group
+    direct = str(issue.get("state_group") or "").strip().lower()
+    if direct:
+        return direct
+    detail = issue.get("state_detail")
+    if isinstance(detail, dict):
+        group = str(detail.get("group") or "").strip().lower()
+        if group:
+            return group
+    state_id = str(field.get("id") if isinstance(field, dict) else field or "").strip()
+    for state in states:
+        if str(state.get("id") or "").strip() == state_id:
+            return str(state.get("group") or "").strip().lower()
+    return ""
+
+
+def _plane_started_state(states) -> str:
+    started = [s for s in states if str(s.get("group") or "").strip().lower() == "started"]
+    for state in started:
+        name = str(state.get("name") or "").strip().lower()
+        if name in ("in progress", "in-progress", "started", "doing"):
+            return str(state.get("id") or "").strip()
+    return str(started[0].get("id") or "").strip() if started else ""
+
+
+def _plane_ticket_view(issue: dict, identifier: str, states, fallback_ref: str = ""):
+    issue = issue if isinstance(issue, dict) else {}
+    sequence = issue.get("sequence_id")
+    sequence_id = 0
+    if sequence not in (None, ""):
+        try:
+            sequence_id = int(sequence)
+        except (TypeError, ValueError):
+            sequence_id = 0
+    ref = ""
+    if sequence_id > 0 and identifier:
+        ref = f"{identifier}-{sequence_id}"
+    if not ref:
+        ref = fallback_ref
+    state_field = issue.get("state")
+    state_id = str(state_field.get("id") if isinstance(state_field, dict) else state_field or "").strip()
+    group = _plane_state_group(issue, states)
+    return {
+        "id": str(issue.get("id") or ""),
+        "ref": ref,
+        "name": str(issue.get("name") or ""),
+        "project": str(issue.get("project") or ""),
+        "sequence_id": sequence_id,
+        "state": state_id,
+        "state_group": group,
+        "in_progress": group == "started",
+    }
+
+
+def _plane_get_issue_by_id(project_id: str, issue_id: str) -> dict:
+    ws = urllib.parse.quote(PLANE_WORKSPACE, safe="")
+    pid = urllib.parse.quote(project_id, safe="")
+    iid = urllib.parse.quote(issue_id, safe="")
+    base = f"/api/v1/workspaces/{ws}/projects/{pid}"
+    last_status = 0
+    for resource in ("work-items", "issues"):
+        st, body = plane_request("GET", f"{base}/{resource}/{iid}/")
+        last_status = st
+        if st == 200 and isinstance(body, dict) and str(body.get("id") or "").strip():
+            return body
+        if st not in (200, 404):
+            break
+    if last_status == 404:
+        raise PlaneBrokerError(404, "plane ticket not found")
+    raise PlaneBrokerError(502, f"plane ticket lookup HTTP {last_status}")
+
+
+def _plane_create_ticket(project_id: str, title: str, description: str) -> dict:
+    ws = urllib.parse.quote(PLANE_WORKSPACE, safe="")
+    pid = urllib.parse.quote(project_id, safe="")
+    base = f"/api/v1/workspaces/{ws}/projects/{pid}"
+    payload = {"name": title}
+    if description:
+        description_html = esc(description.replace("\r\n", "\n")).replace("\n", "<br>")
+        payload["description_html"] = f"<p>{description_html}</p>"
+    last_status = 0
+    for resource in ("work-items", "issues"):
+        st, body = plane_request("POST", f"{base}/{resource}/", payload)
+        last_status = st
+        if st in (200, 201) and isinstance(body, dict) and str(body.get("id") or "").strip():
+            issue = dict(body)
+            if not issue.get("sequence_id"):
+                iid = urllib.parse.quote(str(issue.get("id")), safe="")
+                for detail_resource in ("work-items", "issues"):
+                    dst, detail = plane_request("GET", f"{base}/{detail_resource}/{iid}/")
+                    if dst == 200 and isinstance(detail, dict):
+                        issue = {**issue, **detail}
+                        if issue.get("sequence_id"):
+                            break
+            return issue
+    raise PlaneBrokerError(502, f"plane create ticket HTTP {last_status}")
+
+
+def _plane_update_issue_state(project_id: str, issue_id: str, state_id: str) -> dict:
+    ws = urllib.parse.quote(PLANE_WORKSPACE, safe="")
+    pid = urllib.parse.quote(project_id, safe="")
+    iid = urllib.parse.quote(issue_id, safe="")
+    base = f"/api/v1/workspaces/{ws}/projects/{pid}"
+    last_status = 0
+    for resource in ("work-items", "issues"):
+        st, body = plane_request("PATCH", f"{base}/{resource}/{iid}/", {"state": state_id})
+        last_status = st
+        if st in (200, 201):
+            return body if isinstance(body, dict) else {}
+    raise PlaneBrokerError(502, f"plane update ticket HTTP {last_status}")
+
+
+def _plane_ticket_common(data: dict):
+    project_id = str(data.get("project_id") or "").strip()
+    if not PLANE_UUID_RE.fullmatch(project_id):
+        raise ValueError("invalid project_id")
+    raw_agent = str(data.get("agent") or "agent").strip()
+    agent = _broker_clean_text(raw_agent, 80)
+    if not PLANE_BROKER_AGENT_RE.fullmatch(agent):
+        raise ValueError("invalid agent")
+    return project_id, agent
+
+
+def _plane_broker_ticket_ensure(data: dict, role: str):
+    if role != "agent":
+        raise PermissionError("ticket operation not allowed for token role")
+    project_id, _ = _plane_ticket_common(data)
+    requested_ref = str(data.get("requested_ref") or "").strip().upper()
+    if requested_ref and not PLANE_REF_RE.fullmatch(requested_ref):
+        raise ValueError("invalid requested_ref")
+    title = re.sub(r"\s+", " ", str(data.get("title") or "")).strip()
+    if not title:
+        raise ValueError("title is required")
+    if len(title) > PLANE_TICKET_TITLE_MAX:
+        raise ValueError("title too long")
+    description = str(data.get("description") or "").strip()
+    if len(description) > PLANE_TICKET_DESCRIPTION_MAX:
+        raise ValueError("description too long")
+    with PLANE_BROKER_TICKET_LOCK:
+        identifier = _plane_project_identifier(project_id)
+        states = _plane_project_states(project_id)
+        ws = urllib.parse.quote(PLANE_WORKSPACE, safe="")
+        requested_exists = False
+        requested_state_group = ""
+        if requested_ref:
+            st, body = plane_request(
+                "GET", f"/api/v1/workspaces/{ws}/issues/{urllib.parse.quote(requested_ref, safe='')}/"
+            )
+            if st == 200 and isinstance(body, dict) and str(body.get("id") or "").strip():
+                issue = body
+                issue_project = str(issue.get("project") or "").strip()
+                if issue_project != project_id:
+                    raise PlaneBrokerError(409, f"ticket {requested_ref} belongs to another project")
+                view = _plane_ticket_view(issue, identifier, states, fallback_ref=requested_ref)
+                requested_exists = True
+                requested_state_group = view["state_group"]
+                if requested_state_group not in ("completed", "cancelled"):
+                    return 200, {
+                        "ok": True,
+                        "status": "exists",
+                        "requested_ref": requested_ref,
+                        "requested_exists": True,
+                        "requested_state_group": requested_state_group,
+                        "in_progress": view["in_progress"],
+                        "ticket": view,
+                    }
+            elif st != 404:
+                raise PlaneBrokerError(502, f"plane resolve ticket HTTP {st}")
+        created = _plane_create_ticket(project_id, title, description)
+        view = _plane_ticket_view(created, identifier, states)
+        return 200, {
+            "ok": True,
+            "status": "created",
+            "requested_ref": requested_ref,
+            "requested_exists": requested_exists,
+            "requested_state_group": requested_state_group,
+            "in_progress": view["in_progress"],
+            "ticket": view,
+        }
+
+
+def _plane_broker_ticket_start(data: dict, role: str):
+    if role != "agent":
+        raise PermissionError("ticket operation not allowed for token role")
+    project_id, _ = _plane_ticket_common(data)
+    ref = str(data.get("ref") or "").strip().upper()
+    if ref and not PLANE_REF_RE.fullmatch(ref):
+        raise ValueError("invalid ref")
+    issue_id = str(data.get("issue_id") or "").strip()
+    if issue_id and not PLANE_UUID_RE.fullmatch(issue_id):
+        raise ValueError("invalid issue_id")
+    if not ref and not issue_id:
+        raise ValueError("ref or issue_id is required")
+    with PLANE_BROKER_TICKET_LOCK:
+        identifier = _plane_project_identifier(project_id)
+        states = _plane_project_states(project_id)
+        ws = urllib.parse.quote(PLANE_WORKSPACE, safe="")
+        if ref:
+            st, body = plane_request(
+                "GET", f"/api/v1/workspaces/{ws}/issues/{urllib.parse.quote(ref, safe='')}/"
+            )
+            if st == 404:
+                raise PlaneBrokerError(404, f"ticket {ref} not found")
+            if st != 200 or not isinstance(body, dict) or not str(body.get("id") or "").strip():
+                raise PlaneBrokerError(502, f"plane resolve ticket HTTP {st}")
+            issue = body
+        else:
+            issue = _plane_get_issue_by_id(project_id, issue_id)
+        issue_uuid = str(issue.get("id") or "").strip()
+        if issue_id and issue_uuid != issue_id:
+            raise PlaneBrokerError(409, "ticket id does not match ref")
+        issue_project = str(issue.get("project") or "").strip()
+        if issue_project != project_id:
+            raise PlaneBrokerError(409, "ticket belongs to another project")
+        view = _plane_ticket_view(issue, identifier, states, fallback_ref=ref)
+        if view["in_progress"]:
+            return 200, {"ok": True, "status": "busy", "ticket": view}
+        started_state_id = _plane_started_state(states)
+        if not started_state_id:
+            raise PlaneBrokerError(502, "plane project has no started state")
+        _plane_update_issue_state(project_id, issue_uuid, started_state_id)
+        updated = dict(issue)
+        updated["state"] = started_state_id
+        updated.pop("state_detail", None)
+        updated.pop("state_group", None)
+        updated_view = _plane_ticket_view(updated, identifier, states, fallback_ref=ref)
+        return 200, {"ok": True, "status": "started", "ticket": updated_view}
 
 
 def esc(val) -> str:
@@ -2642,7 +2936,11 @@ class Handler(BaseHTTPRequestHandler):
         return ""
 
     def _handle_plane_broker_post(self, parsed):
-        if parsed.path != PLANE_BROKER_PATH:
+        if parsed.path not in (
+            PLANE_BROKER_COMMENT_PATH,
+            PLANE_BROKER_TICKET_ENSURE_PATH,
+            PLANE_BROKER_TICKET_START_PATH,
+        ):
             self._drain_api_body()
             self._reply(404, {"error": "not found"})
             return
@@ -2654,9 +2952,17 @@ class Handler(BaseHTTPRequestHandler):
         data = self._read_api_json()
         if data is None:
             return
-        event = str(data.get("event") or "").strip().lower()
         try:
-            status, body = _plane_broker_post_comments(event, data, role)
+            if parsed.path == PLANE_BROKER_COMMENT_PATH:
+                event = str(data.get("event") or "").strip().lower()
+                status, body = _plane_broker_post_comments(event, data, role)
+            elif parsed.path == PLANE_BROKER_TICKET_ENSURE_PATH:
+                status, body = _plane_broker_ticket_ensure(data, role)
+            else:
+                status, body = _plane_broker_ticket_start(data, role)
+        except PlaneBrokerError as exc:
+            self._reply(exc.status, {"error": exc.message})
+            return
         except PermissionError:
             self._reply(403, {"error": "event not allowed for token role"})
             return

@@ -745,6 +745,233 @@ class NotifyRouterTests(unittest.TestCase):
         )
         self.assertEqual(status, 400)
 
+    def test_plane_broker_ticket_ensure_start_lifecycle(self):
+        original = app.plane_request
+        self.addCleanup(setattr, app, "plane_request", original)
+        pid = "11111111-1111-1111-1111-111111111111"
+        other_pid = "22222222-2222-2222-2222-222222222222"
+        issues = {
+            "FIN-1": {
+                "id": "33333333-3333-3333-3333-333333333333",
+                "project": pid,
+                "sequence_id": 1,
+                "name": "Landing page",
+                "state": "state-backlog",
+            },
+            "FIN-2": {
+                "id": "44444444-4444-4444-4444-444444444444",
+                "project": pid,
+                "sequence_id": 2,
+                "name": "Busy work",
+                "state": "state-started",
+            },
+            "OTHER-1": {
+                "id": "55555555-5555-5555-5555-555555555555",
+                "project": other_pid,
+                "sequence_id": 1,
+                "name": "Other project",
+                "state": "state-backlog",
+            },
+            "FIN-5": {
+                "id": "77777777-7777-7777-7777-777777777777",
+                "project": pid,
+                "sequence_id": 5,
+                "name": "Scaffolding",
+                "state": "state-done",
+            },
+        }
+        next_seq = {"value": 3}
+        calls = []
+        patch_payloads = []
+
+        def fake_plane_request(method, path, payload=None):
+            calls.append((method, path, payload))
+            if method == "GET" and path == f"/api/v1/workspaces/homelab/projects/{pid}/":
+                return 200, {"id": pid, "identifier": "FIN"}
+            if method == "GET" and path == f"/api/v1/workspaces/homelab/projects/{other_pid}/":
+                return 200, {"id": other_pid, "identifier": "OTHER"}
+            if method == "GET" and path == f"/api/v1/workspaces/homelab/projects/{pid}/states/":
+                return 200, [
+                    {"id": "state-backlog", "group": "backlog", "name": "Backlog"},
+                    {"id": "state-started", "group": "started", "name": "In Progress"},
+                    {"id": "state-done", "group": "completed", "name": "Done"},
+                ]
+            if method == "GET" and path.startswith("/api/v1/workspaces/homelab/issues/"):
+                ref = path.split("/")[-2]
+                if ref in issues:
+                    return 200, dict(issues[ref])
+                return 404, {"error": "not found"}
+            if method == "POST" and path == f"/api/v1/workspaces/homelab/projects/{pid}/work-items/":
+                seq = next_seq["value"]
+                created = {
+                    "id": f"66666666-6666-6666-6666-66666666666{seq}",
+                    "project": pid,
+                    "sequence_id": seq,
+                    "name": (payload or {}).get("name"),
+                    "state": "state-backlog",
+                }
+                issues[f"FIN-{seq}"] = created
+                next_seq["value"] += 1
+                return 201, dict(created)
+            if method == "PATCH" and path.startswith(
+                f"/api/v1/workspaces/homelab/projects/{pid}/work-items/"
+            ):
+                issue_id = path.split("/")[-2]
+                patch_payloads.append((issue_id, payload))
+                for ref, issue in issues.items():
+                    if issue["id"] == issue_id:
+                        issue["state"] = (payload or {}).get("state")
+                        return 200, dict(issue)
+                return 404, {"error": "not found"}
+            return 404, {"error": "unexpected"}
+
+        app.plane_request = fake_plane_request
+        ensure_url = "/plane-broker/v1/tickets/ensure"
+        start_url = "/plane-broker/v1/tickets/start"
+        agent_headers = {"Authorization": "Bearer plane-agent-token-secret"}
+        ci_headers = {"Authorization": "Bearer plane-ci-token-secret"}
+
+        status, _ = self.http_request("POST", ensure_url, {"project_id": pid})
+        self.assertEqual(status, 401)
+
+        status, _ = self.http_request(
+            "POST",
+            ensure_url,
+            {"project_id": pid, "title": "x"},
+            ci_headers,
+        )
+        self.assertEqual(status, 403)
+
+        status, body = self.http_request(
+            "POST",
+            ensure_url,
+            {"project_id": pid, "requested_ref": "fin-1", "title": "Landing page", "agent": "agent-1"},
+            agent_headers,
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(body["status"], "exists")
+        self.assertFalse(body["in_progress"])
+        self.assertEqual(body["ticket"]["ref"], "FIN-1")
+
+        status, body = self.http_request(
+            "POST",
+            ensure_url,
+            {"project_id": pid, "requested_ref": "FIN-2", "title": "Busy work", "agent": "agent-1"},
+            agent_headers,
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(body["status"], "exists")
+        self.assertTrue(body["in_progress"])
+
+        status, body = self.http_request(
+            "POST",
+            ensure_url,
+            {"project_id": pid, "requested_ref": "FIN-5", "title": "Landing page", "agent": "agent-1"},
+            agent_headers,
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(body["status"], "created")
+        self.assertTrue(body["requested_exists"])
+        self.assertEqual(body["requested_state_group"], "completed")
+        self.assertEqual(body["ticket"]["ref"], "FIN-3")
+        self.assertEqual(body["ticket"]["name"], "Landing page")
+
+        status, body = self.http_request(
+            "POST",
+            ensure_url,
+            {"project_id": pid, "requested_ref": "FIN-9", "title": "New feature", "agent": "agent-1"},
+            agent_headers,
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(body["status"], "created")
+        self.assertFalse(body["requested_exists"])
+        self.assertEqual(body["requested_ref"], "FIN-9")
+        self.assertEqual(body["ticket"]["ref"], "FIN-4")
+        self.assertEqual(body["ticket"]["name"], "New feature")
+
+        status, body = self.http_request(
+            "POST",
+            ensure_url,
+            {"project_id": pid, "requested_ref": "OTHER-1", "title": "x", "agent": "agent-1"},
+            agent_headers,
+        )
+        self.assertEqual(status, 409)
+
+        status, _ = self.http_request(
+            "POST",
+            ensure_url,
+            {"project_id": "not-a-uuid", "title": "x", "agent": "agent-1"},
+            agent_headers,
+        )
+        self.assertEqual(status, 400)
+
+        status, _ = self.http_request(
+            "POST",
+            ensure_url,
+            {"project_id": pid, "title": "", "agent": "agent-1"},
+            agent_headers,
+        )
+        self.assertEqual(status, 400)
+
+        status, body = self.http_request(
+            "POST",
+            start_url,
+            {"project_id": pid, "ref": "FIN-1", "issue_id": issues["FIN-1"]["id"], "agent": "agent-1"},
+            agent_headers,
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(body["status"], "started")
+        self.assertTrue(body["ticket"]["in_progress"])
+        self.assertEqual(body["ticket"]["state_group"], "started")
+        self.assertEqual(patch_payloads, [(issues["FIN-1"]["id"], {"state": "state-started"})])
+
+        status, body = self.http_request(
+            "POST",
+            start_url,
+            {"project_id": pid, "ref": "FIN-2", "agent": "agent-1"},
+            agent_headers,
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(body["status"], "busy")
+        self.assertEqual(len(patch_payloads), 1)
+
+        status, body = self.http_request(
+            "POST",
+            start_url,
+            {"project_id": pid, "ref": "FIN-3", "agent": "agent-1"},
+            agent_headers,
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(body["status"], "started")
+        self.assertEqual(len(patch_payloads), 2)
+
+        status, body = self.http_request(
+            "POST",
+            start_url,
+            {"project_id": pid, "ref": "FIN-4", "agent": "agent-1"},
+            agent_headers,
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(body["status"], "started")
+        self.assertEqual(len(patch_payloads), 3)
+
+        status, _ = self.http_request(
+            "POST",
+            start_url,
+            {"project_id": pid, "ref": "FIN-1", "agent": "agent-1"},
+            ci_headers,
+        )
+        self.assertEqual(status, 403)
+
+        status, _ = self.http_request(
+            "POST",
+            start_url,
+            {"project_id": pid, "agent": "agent-1"},
+            agent_headers,
+        )
+        self.assertEqual(status, 400)
+        self.assertNotIn("plane-agent-token-secret", json.dumps(calls))
+
     def test_send_telegram_fake_http_server_and_429_parsing(self):
         fake = ThreadingHTTPServer(("127.0.0.1", 0), FakeTelegramHandler)
         fake.received = []
