@@ -122,19 +122,23 @@
         mode: "0440"
         validate: "/usr/sbin/visudo -cf %s"
 
-    # --- Dual-disk scsi1 setup (/var/lib/app-data, mounted by UUID) ---
-    - name: Resolve dedicated data disk device (prefer stable QEMU scsi1 by-id)
+    # --- Optional dedicated scsi1 data disk (/var/lib/app-data, mounted by UUID) ---
+    # data_disk_gb: 0 omits scsi1; in that case /var/lib/app-data remains on scsi0.
+    - name: Resolve optional dedicated data disk device (prefer stable QEMU scsi1 by-id)
       ansible.builtin.shell: |
-        set -euo pipefail
         if [ -b "{{ data_disk_by_id }}" ]; then
           readlink -f "{{ data_disk_by_id }}"
-        else
+        elif [ -b "{{ data_disk_fallback }}" ]; then
           readlink -f "{{ data_disk_fallback }}"
         fi
       args:
         executable: /bin/bash
       register: resolved_data_disk
       changed_when: false
+
+    - name: Record whether the dedicated scsi1 data disk is present
+      ansible.builtin.set_fact:
+        has_data_disk: "{{ resolved_data_disk.stdout | trim | length > 0 }}"
 
     - name: Ensure GPT partition 1 and ext4 filesystem exist on scsi1
       ansible.builtin.shell: |
@@ -155,11 +159,13 @@
       args:
         executable: /bin/bash
       register: scsi1_uuid
+      when: has_data_disk | bool
 
     - name: Wait for scsi1 UUID symlink in /dev/disk/by-uuid
       ansible.builtin.wait_for:
         path: "/dev/disk/by-uuid/{{ scsi1_uuid.stdout | trim }}"
         timeout: 30
+      when: has_data_disk | bool
 
     - name: Ensure /var/lib/app-data mountpoint exists
       ansible.builtin.file:
@@ -175,12 +181,14 @@
         regexp: '\s+{{ app_data_dir | regex_escape() }}\s+'
         line: "UUID={{ scsi1_uuid.stdout | trim }} {{ app_data_dir }} ext4 defaults,noatime 0 2"
         state: present
+      when: has_data_disk | bool
 
     - name: Mount /var/lib/app-data
       ansible.builtin.command: "mount -t ext4 -o defaults,noatime /dev/disk/by-uuid/{{ scsi1_uuid.stdout | trim }} {{ app_data_dir }}"
       register: mount_res
       failed_when: mount_res.rc != 0 and ('already mounted' not in (mount_res.stderr | default('')))
       changed_when: mount_res.rc == 0
+      when: has_data_disk | bool
 
     # --- Persistent tmpfs runtime directories (survive VM reboots) ---
     - name: Install systemd-tmpfiles config for /run/* runtime secret directories

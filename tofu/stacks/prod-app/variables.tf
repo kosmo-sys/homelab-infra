@@ -106,8 +106,9 @@ variable "os_disk_gb" {
   default = 20
 }
 variable "data_disk_gb" {
-  type    = number
-  default = 20
+  type        = number
+  default     = 20
+  description = "Optional dedicated scsi1 data disk size in GB; 0 disables the second disk."
 }
 variable "datastore_id" {
   type    = string

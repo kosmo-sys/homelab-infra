@@ -106,12 +106,12 @@ variable "os_disk_gb" {
 }
 
 variable "data_disk_gb" {
-  description = "Dedicated DB/app data disk (scsi1, mounted at /var/lib/app-data) size in GB. Supports online expansion."
+  description = "Optional dedicated DB/app data disk (scsi1, mounted at /var/lib/app-data) size in GB; 0 disables scsi1. Supports online expansion."
   type        = number
   default     = 20
   validation {
-    condition     = var.data_disk_gb >= 5 && var.data_disk_gb <= 500
-    error_message = "data_disk_gb must be between 5 and 500."
+    condition     = var.data_disk_gb == 0 || (var.data_disk_gb >= 5 && var.data_disk_gb <= 500)
+    error_message = "data_disk_gb must be 0 (disabled) or between 5 and 500."
   }
 }
 

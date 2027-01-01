@@ -14,7 +14,7 @@ vm_ssh_user           = "ops"
 vm_cores              = 2
 vm_memory_mb          = 2048
 os_disk_gb            = 20
-data_disk_gb          = 20
+data_disk_gb          = 20 # 0 = sin disco scsi1 dedicado
 datastore_id          = "local-lvm"
 app_port              = 8080
 db_engine             = "postgres"

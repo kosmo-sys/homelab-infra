@@ -1,6 +1,8 @@
 ---
 # Zero-downtime online resize of dedicated DB disk (scsi1 -> /var/lib/app-data).
 # Run after increasing data_disk_gb in infra.yaml and applying OpenTofu.
+# Requires an existing initialized scsi1; to add scsi1 to a VM created with
+# data_disk_gb: 0, run bootstrap-prod-app.yml after applying OpenTofu to format/mount it.
 
 - name: Online resize of dedicated scsi1 data disk
   hosts: prod_app

@@ -171,7 +171,8 @@ def validate_and_render(spec: dict, args: argparse.Namespace) -> dict:
     check(cores is not None and 1 <= cores <= 4, "proxmox.vm_cores must be 1..4")
     check(mem is not None and 1024 <= mem <= 4096, "proxmox.vm_memory_mb must be 1024..4096")
     check(os_disk is not None and 10 <= os_disk <= 60, "proxmox.os_disk_gb must be 10..60")
-    check(data_disk is not None and 5 <= data_disk <= 500, "proxmox.data_disk_gb must be 5..500")
+    check(data_disk == 0 or (data_disk is not None and 5 <= data_disk <= 500),
+          "proxmox.data_disk_gb must be 0 (disabled) or 5..500")
 
     port = as_int(get_path(spec, "runtime.port"))
     check(port is not None and 1 <= port <= 65535, "runtime.port must be 1..65535")
