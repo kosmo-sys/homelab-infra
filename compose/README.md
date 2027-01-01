@@ -113,6 +113,26 @@ curl.exe -sI https://plane.kosmosys.work
 
 **Primer uso:** abre `https://plane.kosmosys.work/god-mode/` para crear el administrador de la instancia y luego `https://plane.kosmosys.work` para crear tu cuenta y tu primer workspace.
 
+**Cliente `notify-client` de Plane:** el compose agrega el servicio dedicado `notify-client` (`container_name: plane-notify-client`) en la red `devops-core_devops`, con volumen propio `notify_client_plane:/var/lib/notify-client` y el YAML `notify-client/clients/plane-ntfy-client.yaml` montado read-only en `/config/notify-client.yaml`. El contenedor se construye desde `notify-client/` (`homelab/notify-client:latest`): al arrancar ejecuta como root el `/install.sh` remoto de `notify-router` (que provisiona `notifier` y escribe el `client_id` root-only en el volumen) y luego ejecuta `notify_agent` como `notifier`.
+
+Despliegue en `devops-core` (desde el repo):
+
+```powershell
+scp -r notify-client ops@100.83.196.69:/opt/notify-client
+scp compose\plane\compose.yaml ops@100.83.196.69:/opt/plane/compose.yaml
+```
+
+En `/opt/plane` crear `.env.notify-client` (`chmod 600`, fuera de Git) con `NOTIFY_API_TOKEN=...` (mismo valor de Infisical `platform-notifications/prod`) y luego:
+
+```bash
+cd /opt/plane
+docker compose config --quiet
+docker compose up -d --build notify-client
+docker logs --tail 30 plane-notify-client
+```
+
+`NOTIFY_API_TOKEN` no se guarda en Git; el `client_id` de Plane vive en el volumen `notify_client_plane` (`/var/lib/notify-client/plane-ntfy-client/client-id`, `root:root 0444`).
+
 ---
 
 ## 4. Servicio `notify-router` — Alertas móviles vía Telegram (`devops-core`)
@@ -140,15 +160,39 @@ curl.exe -sI https://plane.kosmosys.work
 
 `notify-router` actúa como broker de interacción: el caller crea la solicitud, `notify-router` maneja Telegram y reintentos, y el caller consume la respuesta por polling. El caller conserva toda la lógica de dominio (por ejemplo, en Plane: texto del comentario, cambio de estado, asignación, permisos).
 
-- `POST /notify-api/v1/interactions` crea una interacción (`consumer`, `request_id` o `Idempotency-Key`, `message` con `title`/`summary`/`fields`/`buttons` URL, y `response`). Tipos de respuesta soportados: `none`, `choice` (botones inline con `options: [{id,label}]`) y `text` (ForceReply; el usuario responde citando el mensaje). Los formularios multi-campo quedan para una fase posterior.
-- `GET /notify-api/v1/interactions/{request_id}` devuelve estado (`queued`, `sent`, `waiting`, `answered`, `expired`, `cancelled`) y respuestas registradas; `GET /notify-api/v1/interactions?consumer=...&state=open` lista interacciones abiertas para conciliación/cron.
-- `GET /notify-api/v1/responses/next?consumer=...&wait=25&lease_seconds=60&limit=1` hace long-poll y reclama respuestas pendientes con un lease; `POST /notify-api/v1/responses/{response_id}/ack` y `/nack` confirman o liberan el lease. Entrega at-least-once: el caller debe ser idempotente por `response_id`.
-- `POST /notify-api/v1/interactions/{request_id}/cancel` cancela una interacción pendiente.
-- Autenticación de callers: `Authorization: Bearer <token>`. El secreto `NOTIFY_API_TOKENS` en Infisical es un JSON `{"consumer":"token"}` para aislar consumidores; `NOTIFY_API_TOKEN` permite un único token compartido como fallback. Sin token configurado la API falla cerrado (`401`).
-- La respuesta entregada contiene solo lo que hizo el usuario: `kind: "text"` + `text`, o `kind: "choice"` + `option_id`/`option_label`, más `request_id`, `consumer`, `user_id` y `received_at`. `notify-router` no indica al caller qué acción de dominio tomar.
+- `POST /notify-api/v1/clients/register` registra el nombre declarado de un cliente (`{"name":"devops-ntfy-client"}`) autenticado solo con `Authorization: Bearer <NOTIFY_API_TOKEN>`. `notify-router` genera un UUID, guarda `client_id = <nombre>-<uuid>` en la tabla `clients` y lo devuelve. Re-registrar el mismo nombre devuelve el mismo `client_id`; el cliente lo persiste en su volumen (por defecto `/var/lib/notify-client/client-id`) para no perderlo al recrear el contenedor.
+- `POST /notify-api/v1/interactions` crea una interacción (`request_id` o `Idempotency-Key`, `callback_id` opcional, `message` con `title`/`summary`/`fields`/`buttons` URL, y `response`). El dueño es el `client_id` autenticado por `X-Notify-Client-Id`; no se toma un `consumer` del cuerpo. `callback_id` es un identificador opaco (máx. 128 chars) que `notify-router` guarda en la interacción y devuelve en las respuestas; el plugin cliente lo usa para resolver su callback o acción local. Tipos de respuesta soportados: `none`, `choice` (botones inline con `options: [{id,label}]`) y `text` (ForceReply; el usuario responde citando el mensaje). Los formularios multi-campo quedan para una fase posterior.
+- `GET /notify-api/v1/interactions/{request_id}` devuelve estado (`queued`, `sent`, `waiting`, `answered`, `expired`, `cancelled`) y respuestas registradas; `GET /notify-api/v1/interactions?state=open` lista solo las interacciones del `client_id` autenticado.
+- `GET /notify-api/v1/responses/next?wait=25&lease_seconds=60&limit=1` hace long-poll y reclama respuestas pendientes del `client_id` con un lease; `POST /notify-api/v1/responses/{response_id}/ack` y `/nack` confirman o liberan el lease. Entrega at-least-once: el caller debe ser idempotente por `response_id`.
+- `GET /notify-api/v1/events` (SSE autenticado con el token y `X-Notify-Client-Id`) emite eventos `response_available` con `response_id`, `request_id`, `callback_id`, `client_id` y `kind`. Es solo un aviso para despertar al plugin cliente: el plugin reclama la respuesta por `/responses/next`, ejecuta su callback/acción local y hace `ack`/`nack`. El long-poll anterior sigue siendo el fallback y la reconciliación cuando SSE se cae o se pierde un evento; no se envían leases ni código por SSE.
+- `POST /notify-api/v1/interactions/{request_id}/cancel` cancela una interacción pendiente del `client_id`.
+- Autenticación de clientes: `Authorization: Bearer <NOTIFY_API_TOKEN>` + `X-Notify-Client-Id: <client_id>`. `NOTIFY_API_TOKEN` es un único token compartido en Infisical; el aislamiento entre clientes es por el `client_id` UUID emitido en el registro y guardado root-only en cada cliente. Sin token configurado la API falla cerrado (`401`).
+- La respuesta entregada contiene solo lo que hizo el usuario: `kind: "text"` + `text` o `kind: "choice"` + `option_id`/`option_label`, más `request_id`, `client_id`, `callback_id`, `user_id` y `received_at`. `notify-router` no indica al caller qué acción de dominio tomar.
 - Para `text`, `notify-router` guarda `(chat_id, message_id) -> request_id`; solo acepta respuestas citando ese mensaje (o vía ForceReply). Para `choice`, usa tokens opacos `ir1:<uuid>` en `callback_data`.
 - El estado de interacciones vive en SQLite `/var/lib/notify-router/interactions.db` (`0600`) dentro de `notify_router_state`; el offset de Telegram en `/var/lib/notify-router/telegram_offset` (`0600`); las acciones Jenkins en `/var/lib/notify-router/actions/` (`0600`, TTL `NOTIFY_ACTION_TTL_SECONDS`). No se persisten secretos.
-- Cliente stdlib de referencia: `compose/devops-core/notify-router/notify_client.py` (`NotifyClient`: `create_interaction`, `get_interaction`, `list_interactions`, `claim_next`, `ack`, `nack`, `process_once(handler)`, `serve(handler)`). El handler pertenece al caller y debe ser idempotente.
+- Cliente stdlib de referencia: `compose/devops-core/notify-router/notify_client.py` (`NotifyClient`) y `notify_agent.py` (`NotifyAgent`: registro inicial y persistencia de `client_id`, `register_callback(callback_id, fn)`, `register_action(callback_id, spec)`, `create_interaction(..., callback_id=...)`, `process_once`, `serve`). El plugin escucha SSE, hace fallback a long-poll y ejecuta el callback o la acción allowlisted registrada para el `callback_id`; el handler pertenece al tool y debe ser idempotente.
+- `notify_agent.py` soporta callbacks Python (`register_callback`) y acciones locales declarativas `webhook` (solo HTTPS a hosts allowlisted, headers opcionales) y `command` (`argv` sin shell, timeout, sin root); el servicio del cliente debe correr como usuario de bajos privilegios dentro del contenedor consumidor.
+- **Mapper YAML:** `notify_config.py` carga la configuración del cliente y sus acciones desde `notify-client.yaml` (`--config`, default `/etc/notify-client/notify-client.yaml`). Ejemplo versionado: [`notify-client.example.yaml`](./devops-core/notify-router/notify-client.example.yaml). El token no va en el YAML: se indica `token_env` (default `NOTIFY_API_TOKEN`) o `token_file`. Para arrancar solo con YAML y acciones declarativas:
+  ```bash
+  python3 -m notify_agent --config /etc/notify-client/notify-client.yaml
+  ```
+  Las claves de `actions` son los `callback_id` que el cliente ejecutará localmente; los callbacks Python se pasan opcionalmente con `build_agent_from_config(path, callbacks={...})`. El YAML se valida al cargar (tipo de acción, `argv`, URL, hosts y números).
+- **Varios clientes / varios YAML:** un mismo servicio puede cargar un cliente (`--config /etc/notify-client/notify-client.yaml`) o un directorio (`--config-dir /etc/notify-client/clients.d`). En modo directorio cada archivo `*.yaml`/`*.yml` es un cliente y el nombre del archivo debe coincidir con `client.name` (`plane-ntfy-client.yaml` → `client.name: plane-ntfy-client`); los nombres y `state_path` deben ser únicos. El `state_path` por defecto es `/var/lib/notify-client/<client-name>/client-id`. Provisión: `python3 -m notify_provision --config-dir /etc/notify-client/clients.d`; servicio: `python3 -m notify_agent --config-dir /etc/notify-client/clients.d`. Todos los clientes del proceso comparten el usuario `notifier` y el token de vault. Los clientes versionados viven en [`../notify-client/clients/`](../notify-client/clients/) (`plane-ntfy-client`, `devtools-ntfy-client`).
+- **Aislamiento de acciones:** el YAML es root-owned y no editable por agentes (`root:notifier 0640`). Un proceso root de provisión (`python3 -m notify_provision --config /etc/notify-client/notify-client.yaml`) crea el usuario sistema `notifier`, registra el cliente si falta, deja `/var/lib/notify-client/client-id` en `root:root 0444` y ajusta permisos de config/token. El servicio `notify_agent` corre como `notifier`; si detecta `euid=0` rechaza ejecutar acciones y el CLI se niega a arrancar como root. El proceso root dueño del contenedor debe provisionar antes de arrancar el servicio.
+- **Formato Telegram in-first:** los webhooks de Jenkins y Grafana se renderizan como tarjetas compactas: icono/estado, título, resumen recortado, como máximo 12 campos clave y enlace a la plataforma al final. Los botones de decisión (`Proceed`/acciones/opciones) van en el mensaje para decidir sin abrir la plataforma; el enlace queda como apoyo. Grafana resume severidad/estado/alertas y enlaza dashboard/panel; mensajes largos se recortan a ~1400 caracteres para evitar sobrecarga.
+- **Jenkins síncrono:** cada `input` de Jenkins espera en el job; la acción `jenkins_input_proceed` guarda job/build/input y solo ejecuta `proceedEmpty` mientras Jenkins siga esperando. Si el build fue detenido/finalizado, Jenkins responde 404/error y `notify-router` no ejecuta ninguna instrucción stale. El botón `Proceed` y el enlace a Jenkins van juntos en la tarjeta de aprobación.
+- **Instalación desde notify-router:** `GET /install.sh` sirve `install-client.sh`; los módulos cliente se descargan de `GET /notify-api/v1/client/<file>` (misma allowlist de red de Caddy). Uso root dentro del contenedor consumidor:
+  ```bash
+  NOTIFY_API_TOKEN=... NOTIFY_CLIENT_NAME=plane-ntfy-client \
+    NOTIFY_ROUTER_URL=http://notify-router:8085 \
+    bash -c 'curl -fsSL http://notify-router:8085/install.sh | bash'
+  ```
+  El script descarga los módulos, crea/actualiza el paquete, conserva un YAML existente o crea uno mínimo root-owned y ejecuta `notify_provision`. **No debe ejecutarse como agente normal**; sí como root en build/entrypoint o por el operador.
+- **Persistencia en contenedores:** ejecutar `install.sh` dentro de un contenedor solo escribe en su capa efímera; al recrear la imagen se pierden código/usuario/config. Para que quede GitOps y persistente:
+  - montar un volumen persistente en `/var/lib/notify-client` (guarda el `client_id` no regenerable);
+  - hornear el paquete/instalador en la imagen o montar `/etc/notify-client` con el YAML root-owned;
+  - ejecutar `install.sh`/`notify_provision` idempotentemente en el entrypoint root antes de arrancar el servicio como `notifier`, o fijar un UID/GID estable para `notifier` en la imagen;
+  - no montar el volumen de config como escribible por el usuario del agente.
 - `Caddyfile` expone `https://plane.kosmosys.work/notify-api/*` hacia `notify-router:8085` solo desde `remote_ip 10.11.11.82` (`dev-agents`); el resto recibe `403`. Los contenedores de la red `devops` pueden llamar directo a `http://notify-router:8085/notify-api/v1/...`.
 
 **Variables de entorno opcionales:**
@@ -182,11 +226,11 @@ curl.exe -sI https://plane.kosmosys.work
   - `JENKINS_API_USER` (usuario Jenkins dedicado o autorizado para aprobar inputs)
   - `JENKINS_API_TOKEN` (API token Jenkins asociado)
   - `TELEGRAM_ALLOWED_USER_IDS` (IDs numéricos de Telegram separados por coma; sin valor, callbacks/respuestas se rechazan)
-  - `NOTIFY_API_TOKENS` (JSON `{"consumer":"token"}` para la API de interacciones; opcional `NOTIFY_API_TOKEN` compartido como fallback)
+  - `NOTIFY_API_TOKEN` (token plano compartido para autenticar clientes de `/notify-api/v1`; cada cliente se identifica además con su `client_id` registrado)
 - Identidades de máquina en Infisical:
   - **`jenkins-infra`** (`Viewer` en `platform-notifications`): Jenkins lee `TELEGRAM_WEBHOOK_SHARED_SECRET` en memoria para publicar webhooks.
   - **`notify-router`** (dedicada, `Viewer` en `platform-notifications`): `notify-router` autentica con Universal Auth y obtiene los secretos al arrancar y cada `INFISICAL_REFRESH_SECONDS`, manteniéndolos **solo en memoria** (sin archivo de config, sin copia en `.env.notify-router`).
-- En `devops-core`, `/opt/devops-core/.env.notify-router` (`chmod 600`, fuera de Git) solo contiene el bootstrap `INFISICAL_CLIENT_ID`/`INFISICAL_CLIENT_SECRET` (y opcionalmente `INFISICAL_PROJECT_ID`, `INFISICAL_DOMAIN`, etc.) más `TZ` de Compose. No debe contener `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, `TELEGRAM_WEBHOOK_SHARED_SECRET`, `JENKINS_API_TOKEN` ni `PLANE_API_KEY`.
+- En `devops-core`, `/opt/devops-core/.env.notify-router` (`chmod 600`, fuera de Git) solo contiene el bootstrap `INFISICAL_CLIENT_ID`/`INFISICAL_CLIENT_SECRET` (y opcionalmente `INFISICAL_PROJECT_ID`, `INFISICAL_DOMAIN`, etc.) más `TZ` de Compose. No debe contener `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, `TELEGRAM_WEBHOOK_SHARED_SECRET`, `JENKINS_API_TOKEN`, `PLANE_API_KEY` ni `NOTIFY_API_TOKEN`.
 
 ### Despliegue y verificación
 
@@ -207,11 +251,17 @@ docker compose up -d --build --force-recreate notify-router
 docker exec devops-caddy caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile
 ```
 
+El mismo despliegue está versionado en `compose/devops-core/notify-router/deploy-devops-core.sh` (backup remoto, copia de archivos runtime, rebuild de `notify-router`, validación/reload de Caddy y health check). Se ejecuta desde el checkout del repo:
+
+```powershell
+bash compose/devops-core/notify-router/deploy-devops-core.sh
+```
+
 ### Verificación manual después del despliegue
 
 ```bash
 # 1. Salud: debe mostrar secrets_loaded=true, poller_alive=true,
-#    approval_configured=true, api_configured=true (si NOTIFY_API_TOKENS esta cargado):
+#    approval_configured=true, api_configured=true (si NOTIFY_API_TOKEN esta cargado):
 docker exec notify-router python3 - <<'PY'
 import urllib.request
 print(urllib.request.urlopen("http://127.0.0.1:8085/health", timeout=5).read().decode())
@@ -230,10 +280,10 @@ docker exec notify-router python3 -c 'import urllib.request; print(urllib.reques
 
 - **Verificación controlada sin Telegram real:** desde el repo local, correr los tests unitarios (usan directorios temporales, sender falso y servidores HTTP falsos locales de Telegram, Jenkins e Infisical; no requieren red ni credenciales reales):
   ```bash
-  python3 -m py_compile compose/devops-core/notify-router/app.py compose/devops-core/notify-router/notify_secrets.py compose/devops-core/notify-router/interaction_store.py compose/devops-core/notify-router/notify_client.py compose/devops-core/notify-router/test_app.py
+  python3 -m py_compile compose/devops-core/notify-router/app.py compose/devops-core/notify-router/notify_secrets.py compose/devops-core/notify-router/interaction_store.py compose/devops-core/notify-router/notify_client.py compose/devops-core/notify-router/notify_agent.py compose/devops-core/notify-router/test_app.py
   python3 -m unittest discover -s compose/devops-core/notify-router -p "test_*.py" -v
   ```
-- **Prueba real opcional:** publicar un `POST /webhook/test` con `X-Webhook-Token` (secreto en Infisical `platform-notifications/prod`) o ejecutar un pipeline con gate `input id: 'approve'` y pulsar **Proceed** en Telegram; para el flujo Plane, un caller con token de `NOTIFY_API_TOKENS` llama `/notify-api/v1/interactions` y consume respuestas con `/notify-api/v1/responses/next` + `ack` (o usando `notify_client.py`). Para pruebas sin Telegram real usar `TELEGRAM_API_BASE_URL` apuntando a un servidor falso local y estado temporal.
+- **Prueba real opcional:** publicar un `POST /webhook/test` con `X-Webhook-Token` (secreto en Infisical `platform-notifications/prod`) o ejecutar un pipeline con gate `input id: 'approve'` y pulsar **Proceed** en Telegram; para el flujo de interacciones, registrar un cliente y usar `NotifyClient`/`NotifyAgent` con `NOTIFY_API_TOKEN` + `X-Notify-Client-Id` contra `/notify-api/v1/interactions` y consumir respuestas con SSE/`responses/next` + `ack`. Para pruebas sin Telegram real usar `TELEGRAM_API_BASE_URL` apuntando a un servidor falso local y estado temporal.
 
 ### Integraciones verificadas en vivo
 
@@ -487,6 +537,12 @@ No se creo ningun proyecto ni pagina de prueba.
 - `notify-router` guarda la key en `/var/lib/notify-router/plane_api_key` (`0600`, usuario `notify`) dentro del volumen `notify_router_state`, y la carga al arrancar. Así sobrevive a reinicios y recreaciones del contenedor.
 - Si la entrega falla, `infra-scaffold` solo avisa y sigue; el proxy responde `503` hasta una entrega exitosa.
 - Hasta la primera ejecución aprobada de `infra-scaffold` después de desplegar este cambio, `/_ro/health` responde `503` (`PLANE_API_KEY not configured on devops-core`). No hay paso manual.
+
+**Broker de comentarios de CI-Fast en Plane:**
+
+- `notify-router` expone `POST /plane-broker/v1/ci-alert/comment` (Caddy solo permite `remote_ip 10.11.11.82`; Jenkins llama directo a `http://notify-router:8085`). Requiere `Authorization: Bearer <token>`: `PLANE_BROKER_AGENT_TOKEN` solo acepta eventos `claimed`, `released` y `fix_released`; `PLANE_BROKER_CI_TOKEN` solo acepta `failed`, `updated` y `green`. Ambos viven en Infisical `platform-notifications/prod` y se cargan en memoria.
+- El broker resuelve cada `plane_refs` a issue UUID/proyecto, publica el comentario en `/work-items/<uuid>/comments/` (fallback `/issues/`) y deduplica por `plane-broker:<event_id>` antes de publicarlo. Los comentarios empiezan con `[agent:<id>]` o `[ci-fast]`; este corte no cambia estados de Plane.
+- `devtools` agrega `Plane-Ref: <ticket>` al merge commit y comenta claim/release/fix; `ci-fast` guarda ese `Plane-Ref` en la descripción del issue `ci::alert` y comenta fallo/actualización/verde. Si el alert viene de un commit sin `Plane-Ref`, no se comenta en Plane.
 
 **Despliegue:**
 ```powershell

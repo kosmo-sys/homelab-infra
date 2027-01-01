@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 """Small stdlib client library for notify-router interactions API.
 
-Callers use this to create interaction requests, claim response events, run
-their own handler callback, and ack/nack the events. Domain actions stay in the
-caller.
+A registered client authenticates with the shared NOTIFY_API_TOKEN and its
+server-issued X-Notify-Client-Id. Domain actions stay local to the caller.
 """
 import json
 import time
@@ -20,45 +19,73 @@ class NotifyClientError(RuntimeError):
         self.body = body
 
 
+def _request_json(method, url, token, payload=None, timeout=10.0, client_id=None):
+    data = None
+    headers = {
+        "Accept": "application/json",
+        "Authorization": f"Bearer {token}",
+    }
+    if client_id:
+        headers["X-Notify-Client-Id"] = client_id
+    if payload is not None:
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read()
+            return resp.status, (json.loads(raw.decode("utf-8")) if raw else {})
+    except urllib.error.HTTPError as exc:
+        raw = b""
+        try:
+            raw = exc.read()
+        except Exception:
+            pass
+        try:
+            exc.close()
+        except Exception:
+            pass
+        try:
+            body = json.loads(raw.decode("utf-8")) if raw else {}
+        except Exception:
+            body = {"error": raw.decode("utf-8", errors="replace")[:200]}
+        return exc.code, body
+
+
 class NotifyClient:
-    def __init__(self, base_url: str, consumer: str, token: str, timeout: float = 10.0):
+    def __init__(self, base_url: str, client_id: str, token: str, timeout: float = 10.0):
         self.base_url = base_url.rstrip("/")
-        self.consumer = consumer
+        self.client_id = client_id
         self.token = token
         self.timeout = timeout
 
-    def _request(self, method: str, path: str, payload=None, query=None, timeout=None):
+    @staticmethod
+    def register(base_url: str, token: str, name: str, timeout: float = 10.0):
+        status, body = _request_json(
+            "POST",
+            base_url.rstrip("/") + "/notify-api/v1/clients/register",
+            token,
+            payload={"name": name},
+            timeout=timeout,
+        )
+        if status >= 300:
+            err = body.get("error") if isinstance(body, dict) else body
+            raise NotifyClientError(f"register_client failed (HTTP {status}): {err}", status, body)
+        return body
+
+    def _request(self, method, path, payload=None, query=None, timeout=None):
         url = self.base_url + path
         if query:
             url += "?" + urllib.parse.urlencode(query)
-        data = None
-        headers = {
-            "Accept": "application/json",
-            "Authorization": f"Bearer {self.token}",
-        }
-        if payload is not None:
-            data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-            headers["Content-Type"] = "application/json"
-        req = urllib.request.Request(url, data=data, headers=headers, method=method)
-        try:
-            with urllib.request.urlopen(req, timeout=timeout or self.timeout) as resp:
-                raw = resp.read()
-                return resp.status, (json.loads(raw.decode("utf-8")) if raw else {})
-        except urllib.error.HTTPError as exc:
-            raw = b""
-            try:
-                raw = exc.read()
-            except Exception:
-                pass
-            try:
-                exc.close()
-            except Exception:
-                pass
-            try:
-                body = json.loads(raw.decode("utf-8")) if raw else {}
-            except Exception:
-                body = {"error": raw.decode("utf-8", errors="replace")[:200]}
-            return exc.code, body
+        status, body = _request_json(
+            method,
+            url,
+            self.token,
+            payload=payload,
+            timeout=timeout or self.timeout,
+            client_id=self.client_id,
+        )
+        return status, body
 
     @staticmethod
     def _raise_on_error(status, body, action: str):
@@ -72,16 +99,16 @@ class NotifyClient:
         response=None,
         request_id: str = None,
         idempotency_key: str = None,
-        consumer: str = None,
+        callback_id: str = None,
     ):
-        consumer_name = consumer or self.consumer
         req_id = request_id or idempotency_key or uuid.uuid4().hex
         payload = {
-            "consumer": consumer_name,
             "request_id": req_id,
             "message": message,
             "response": response or {"type": "none"},
         }
+        if callback_id is not None:
+            payload["callback_id"] = callback_id
         status, body = self._request("POST", "/notify-api/v1/interactions", payload=payload)
         self._raise_on_error(status, body, "create_interaction")
         return body
@@ -92,19 +119,14 @@ class NotifyClient:
         self._raise_on_error(status, body, "get_interaction")
         return body
 
-    def list_interactions(self, state: str = "open", limit: int = 100, consumer: str = None):
-        query = {
-            "consumer": consumer or self.consumer,
-            "state": state,
-            "limit": str(limit),
-        }
+    def list_interactions(self, state: str = "open", limit: int = 100):
+        query = {"state": state, "limit": str(limit)}
         status, body = self._request("GET", "/notify-api/v1/interactions", query=query)
         self._raise_on_error(status, body, "list_interactions")
         return body.get("interactions", [])
 
-    def claim_next(self, wait: int = 0, lease_seconds: int = 60, limit: int = 1, consumer: str = None):
+    def claim_next(self, wait: int = 0, lease_seconds: int = 60, limit: int = 1):
         query = {
-            "consumer": consumer or self.consumer,
             "wait": str(int(wait)),
             "lease_seconds": str(int(lease_seconds)),
             "limit": str(int(limit)),

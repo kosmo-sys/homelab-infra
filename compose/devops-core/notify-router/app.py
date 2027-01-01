@@ -9,9 +9,12 @@ Routes:
   GET  /_ro/workspaces/<ws>/issues/<IDENT>-<seq>/
   GET  /_ro/workspaces/<ws>/projects/<project_uuid>/issues/<issue_uuid>/comments/
   POST /internal/plane-key      (internal devops network only; delivers PLANE_API_KEY from Jenkins)
+  POST /plane-broker/v1/ci-alert/comment  (policy-controlled Plane comments for agents/CI-Fast)
   GET  /notify-api/v1/interactions
   GET  /notify-api/v1/interactions/<request_id>
+  GET  /notify-api/v1/events
   GET  /notify-api/v1/responses/next
+  POST /notify-api/v1/clients/register
   POST /notify-api/v1/interactions
   POST /notify-api/v1/interactions/<request_id>/cancel
   POST /notify-api/v1/responses/<response_id>/ack
@@ -28,6 +31,7 @@ import http.cookiejar
 import inspect
 import json
 import os
+import queue
 import re
 import sys
 import threading
@@ -104,6 +108,7 @@ SECRETS = None
 INTERACTIONS = None
 ACTIONS = None
 POLLER = None
+HUB = None
 
 # Only these exact shapes are proxied. The character classes exclude "/", ".", "%"
 # and "?", so no request path can escape the intended Plane API route.
@@ -114,6 +119,25 @@ RO_COMMENTS_RE = re.compile(
     r"([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})/comments/?$"
 )
 PLANE_KEY_RE = re.compile(r"^[!-~]{16,200}$")
+PLANE_REF_RE = re.compile(r"^[A-Z0-9]{2,12}-[0-9]{1,8}$")
+PLANE_BROKER_EVENT_ID_RE = re.compile(r"^[A-Za-z0-9_.:@/-]{1,180}$")
+PLANE_BROKER_AGENT_RE = re.compile(r"^[A-Za-z0-9_.@/-]{1,80}$")
+PLANE_BROKER_PATH = "/plane-broker/v1/ci-alert/comment"
+PLANE_BROKER_EVENTS = {
+    "claimed": "agent",
+    "released": "agent",
+    "fix_released": "agent",
+    "failed": "ci",
+    "updated": "ci",
+    "green": "ci",
+}
+INSTALL_SCRIPT_PATH = os.path.join(os.path.dirname(__file__), "install-client.sh")
+CLIENT_FILES = {
+    "notify_client.py": "notify_client.py",
+    "notify_agent.py": "notify_agent.py",
+    "notify_config.py": "notify_config.py",
+    "notify_provision.py": "notify_provision.py",
+}
 
 _key_lock = threading.Lock()
 
@@ -370,18 +394,24 @@ def send_telegram(text: str, reply_markup=None):
     return None
 
 
-def plane_get(path: str):
+def plane_request(method: str, path: str, payload=None):
     key = current_plane_key()
     if not key:
         return 503, {"ok": False, "error": "PLANE_API_KEY not configured on devops-core"}
+    headers = {
+        "X-Api-Key": key,
+        "Accept": "application/json",
+        "Host": "plane.kosmosys.work",
+    }
+    data = None
+    if payload is not None:
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        headers["Content-Type"] = "application/json"
     req = urllib.request.Request(
         PLANE_INTERNAL_URL + path,
-        headers={
-            "X-Api-Key": key,
-            "Accept": "application/json",
-            "Host": "plane.kosmosys.work",
-        },
-        method="GET",
+        data=data,
+        headers=headers,
+        method=method,
     )
     try:
         with _PLANE_OPENER.open(req, timeout=10) as resp:
@@ -401,38 +431,324 @@ def plane_get(path: str):
         return 502, {"error": "plane upstream error"}
 
 
+def plane_get(path: str):
+    return plane_request("GET", path)
+
+
+def _broker_clean_text(value, limit: int = 300) -> str:
+    text = re.sub(r"\s+", " ", str(value if value is not None else "")).strip()
+    if len(text) > limit:
+        text = text[: max(0, limit - 3)].rstrip() + "..."
+    return text
+
+
+def _broker_safe_url(value, hosts=None) -> str:
+    url = str(value or "").strip()
+    if not url:
+        return ""
+    try:
+        parsed = urllib.parse.urlparse(url)
+    except Exception:
+        return ""
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return ""
+    allowed = tuple(hosts) if hosts is not None else tuple(ALLOWED_URL_HOSTS)
+    if allowed and parsed.hostname and parsed.hostname.lower() not in allowed:
+        return ""
+    return url
+
+
+def _broker_refs(data: dict):
+    raw = data.get("plane_refs")
+    if isinstance(raw, str):
+        raw = re.split(r"[,\s]+", raw.strip())
+    if not isinstance(raw, list):
+        raise ValueError("plane_refs must be a list")
+    refs = []
+    seen = set()
+    for item in raw:
+        ref = str(item or "").strip().upper()
+        if not PLANE_REF_RE.fullmatch(ref):
+            raise ValueError("invalid plane_ref")
+        if ref not in seen:
+            seen.add(ref)
+            refs.append(ref)
+    if not refs:
+        raise ValueError("at least one plane_ref is required")
+    if len(refs) > 10:
+        raise ValueError("too many plane_refs")
+    return refs
+
+
+def _format_plane_broker_comment(event: str, data: dict, role: str):
+    refs = _broker_refs(data)
+    event_id = str(data.get("event_id") or "").strip()
+    if not PLANE_BROKER_EVENT_ID_RE.fullmatch(event_id):
+        raise ValueError("invalid event_id")
+    expected_role = PLANE_BROKER_EVENTS.get(event)
+    if expected_role is None:
+        raise ValueError("invalid event")
+    if role != expected_role:
+        raise PermissionError("event not allowed for token role")
+
+    agent = _broker_clean_text(data.get("agent") or data.get("agent_id") or "agent", 80)
+    if not PLANE_BROKER_AGENT_RE.fullmatch(agent):
+        raise ValueError("invalid agent")
+
+    iid_raw = data.get("gitlab_issue_iid")
+    iid = None
+    if iid_raw not in (None, ""):
+        if isinstance(iid_raw, bool):
+            raise ValueError("invalid gitlab_issue_iid")
+        try:
+            iid = int(iid_raw)
+        except (TypeError, ValueError):
+            raise ValueError("invalid gitlab_issue_iid")
+        if iid <= 0 or iid > 100000000:
+            raise ValueError("invalid gitlab_issue_iid")
+    if event in ("claimed", "fix_released", "failed", "updated", "green") and iid is None:
+        raise ValueError("gitlab_issue_iid is required")
+
+    branch = _broker_clean_text(data.get("branch"), 120)
+    commit = _broker_clean_text(data.get("commit"), 80)
+    stage = _broker_clean_text(data.get("stage"), 120)
+    ttl = _broker_clean_text(data.get("ttl"), 40)
+    title = _broker_clean_text(data.get("gitlab_issue_title"), 200)
+    build_number = _broker_clean_text(data.get("build_number"), 24)
+    issue_url = _broker_safe_url(data.get("gitlab_issue_url"), ("gitlab.kosmosys.work",))
+    build_url = _broker_safe_url(data.get("build_url"), ALLOWED_URL_HOSTS)
+
+    marker = f"plane-broker:{event_id}"
+    if event == "claimed":
+        head = f"[agent:{agent}] Reclamo alerta CI-Fast #{iid}"
+    elif event == "released":
+        head = f"[agent:{agent}] Release mergeado a {branch or 'la rama'}"
+    elif event == "fix_released":
+        head = f"[agent:{agent}] Fix liberado para alerta CI-Fast #{iid}"
+    elif event == "failed":
+        head = f"[ci-fast] CI-Fast fallo en {branch or 'la rama'}"
+    elif event == "updated":
+        head = f"[ci-fast] CI-Fast volvio a fallar en {branch or 'la rama'}"
+    else:
+        head = f"[ci-fast] CI-Fast verde en {branch or 'la rama'}; alerta #{iid} cerrada"
+
+    parts = [f"<p><strong>{esc(head)}</strong></p>"]
+    details = []
+
+    def add(label: str, value: str):
+        if value:
+            details.append(f"<strong>{esc(label)}:</strong> {esc(value)}")
+
+    def add_html(label: str, html_value: str):
+        if html_value:
+            details.append(f"<strong>{esc(label)}:</strong> {html_value}")
+
+    if iid is not None:
+        alert_html = f"#{iid}"
+        if issue_url:
+            alert_html = f'<a href="{esc(issue_url)}">#{iid}</a>'
+        if title:
+            alert_html += f" - {esc(title)}"
+        add_html("Alerta GitLab", alert_html)
+    add("Rama", branch)
+    add("Commit", commit)
+    if event in ("failed", "updated"):
+        add("Etapa", stage)
+    if build_number or build_url:
+        build_html = esc(build_number or "build")
+        if build_url:
+            build_html = f'<a href="{esc(build_url)}">{build_html}</a>'
+        add_html("Build Jenkins", build_html)
+    if event == "claimed":
+        add("Agente", agent)
+        add("TTL", ttl)
+    if event == "released":
+        add("Agente", agent)
+        add("CI-Fast", "pendiente")
+    if event == "fix_released":
+        add("Agente", agent)
+        add("CI-Fast", "pendiente")
+    if event == "green":
+        add("Resultado", "alerta cerrada")
+
+    for line in details:
+        parts.append(f"<p>{line}</p>")
+    parts.append(f"<p><sub>{esc(marker)}</sub></p>")
+    return refs, marker, "".join(parts)
+
+
+def _plane_broker_post_comments(event: str, data: dict, role: str):
+    refs, marker, html_doc = _format_plane_broker_comment(event, data, role)
+    ws = urllib.parse.quote(PLANE_WORKSPACE, safe="")
+    posted, duplicates, errors = [], [], []
+    for ref in refs:
+        st, issue = plane_request("GET", f"/api/v1/workspaces/{ws}/issues/{ref}/")
+        if st != 200 or not isinstance(issue, dict):
+            errors.append({"plane_ref": ref, "error": f"plane resolve HTTP {st}"})
+            continue
+        issue_id = str(issue.get("id") or "").strip()
+        project_id = str(issue.get("project") or "").strip()
+        if not issue_id or not project_id:
+            errors.append({"plane_ref": ref, "error": "plane issue missing id/project"})
+            continue
+        issue_q = urllib.parse.quote(issue_id, safe="")
+        project_q = urllib.parse.quote(project_id, safe="")
+        base = f"/api/v1/workspaces/{ws}/projects/{project_q}"
+
+        duplicate = False
+        comments_ok = False
+        comment_status = None
+        for resource in ("work-items", "issues"):
+            st, body = plane_request("GET", f"{base}/{resource}/{issue_q}/comments/")
+            if st == 200:
+                comments_ok = True
+                if marker in json.dumps(body, ensure_ascii=False):
+                    duplicate = True
+                break
+            comment_status = st
+        if duplicate:
+            duplicates.append({"plane_ref": ref, "issue_id": issue_id})
+            continue
+        if not comments_ok:
+            errors.append({"plane_ref": ref, "error": f"plane comments HTTP {comment_status}"})
+            continue
+
+        posted_ok = False
+        last_status = None
+        for resource in ("work-items", "issues"):
+            st, _ = plane_request(
+                "POST",
+                f"{base}/{resource}/{issue_q}/comments/",
+                {"comment_html": html_doc},
+            )
+            last_status = st
+            if st in (200, 201):
+                posted_ok = True
+                break
+        if posted_ok:
+            posted.append({"plane_ref": ref, "issue_id": issue_id})
+        else:
+            errors.append({"plane_ref": ref, "error": f"plane comment HTTP {last_status}"})
+    body = {
+        "ok": not errors,
+        "event": event,
+        "event_id": str(data.get("event_id") or "").strip(),
+        "posted": posted,
+        "duplicates": duplicates,
+        "errors": errors,
+    }
+    return (200 if not errors else 502), body
+
+
 def esc(val) -> str:
     return html.escape(str(val if val is not None else ""))
 
 
+STATUS_ICONS = {
+    "SUCCESS": "✅",
+    "FAILURE": "❌",
+    "ERROR": "❌",
+    "APPROVAL": "⏳",
+    "UNSTABLE": "⚠️",
+    "WARNING": "⚠️",
+    "FIRING": "🔴",
+    "RESOLVED": "✅",
+}
+
+
+def _status_icon(status: str) -> str:
+    return STATUS_ICONS.get(str(status or "").upper(), "🔔")
+
+
+def _compact_text(value, limit: int = 1400) -> str:
+    text = str(value if value is not None else "").strip()
+    text = re.sub(r"\r\n?", "\n", text)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    if len(text) > limit:
+        return text[: max(0, limit - 1)].rstrip() + "…"
+    return text
+
+
+def _field_lines(fields, limit: int = 12):
+    lines = []
+    for label, value in fields[:limit]:
+        lines.append(f"• <b>{esc(label)}</b>: {esc(value)}")
+    omitted = len(fields) - limit
+    if omitted > 0:
+        lines.append(f"… +{omitted} campos")
+    return lines
+
+
 def format_jenkins(data: dict) -> str:
     job = esc(data.get("job", data.get("name", "jenkins-job")))
-    status = esc(data.get("status", "INFO")).upper()
+    status = str(data.get("status", "INFO")).upper()
     url = esc(data.get("url", "https://jenkins.kosmosys.work"))
-    msg = esc(data.get("message", ""))
-    icon = {"SUCCESS": "✅", "FAILURE": "🚨", "APPROVAL": "⏳", "UNSTABLE": "⚠️"}.get(status, "🔔")
-    lines = [f"{icon} <b>Jenkins · {status}</b>", f"Job: <code>{job}</code>"]
+    msg = _compact_text(data.get("message", ""), 1400)
+    build = data.get("build_number", data.get("build"))
+    lines = [f"{_status_icon(status)} <b>Jenkins · {esc(status)}</b>"]
+    meta = f"<code>{job}</code>"
+    if build is not None and str(build).strip():
+        meta += f" · build <b>#{esc(build)}</b>"
+    lines.append(meta)
     if msg:
         lines.append(msg)
-    lines.append(f'<a href="{url}">Open in Jenkins</a>')
+    lines.append(f'<a href="{url}">Abrir en Jenkins</a>')
     return "\n".join(lines)
 
 
 def format_grafana(data: dict) -> str:
-    status = esc(data.get("status", "firing")).upper()
-    icon = "🚨" if status == "FIRING" else "✅"
-    alerts = data.get("alerts") or []
-    lines = [f"{icon} <b>Grafana · {status}</b>"]
-    if not alerts:
-        lines.append(esc(data.get("message", data.get("title", "Alert notification"))))
-    for a in alerts[:5]:
-        labels = a.get("labels") or {}
-        ann = a.get("annotations") or {}
-        name = esc(labels.get("alertname", "Alert"))
-        summary = esc(ann.get("summary", ann.get("description", "")))
-        lines.append(f"• <b>{name}</b>{(': ' + summary) if summary else ''}")
-    lines.append('<a href="https://grafana.kosmosys.work">Open Grafana</a>')
-    return "\n".join(lines)
+    status = str(data.get("status", "firing")).upper()
+    alerts = data.get("alerts") if isinstance(data.get("alerts"), list) else []
+    first = alerts[0] if alerts and isinstance(alerts[0], dict) else {}
+    labels = first.get("labels") if isinstance(first.get("labels"), dict) else {}
+    annotations = first.get("annotations") if isinstance(first.get("annotations"), dict) else {}
+    title = data.get("title") or labels.get("alertname") or "Alerta Grafana"
+    alert_name = labels.get("alertname") or title
+    severity = labels.get("severity") or data.get("severity") or ""
+    summary = _compact_text(
+        annotations.get("summary")
+        or annotations.get("description")
+        or data.get("message", ""),
+        900,
+    )
+    meta = []
+    if severity:
+        meta.append(str(severity))
+    meta.append("resuelta" if status == "RESOLVED" else "disparada")
+    if len(alerts) > 1:
+        meta.append(f"{len(alerts)} alertas")
+    lines = [f"{_status_icon(status)} <b>{esc(alert_name)}</b>"]
+    if meta:
+        lines.append(" · ".join(esc(item) for item in meta))
+    if summary:
+        lines.append(summary)
+    for alert in alerts[:3]:
+        if not isinstance(alert, dict) or len(alerts) <= 1:
+            continue
+        alert_labels = alert.get("labels") if isinstance(alert.get("labels"), dict) else {}
+        alert_ann = alert.get("annotations") if isinstance(alert.get("annotations"), dict) else {}
+        name = alert_labels.get("alertname", "Alerta")
+        detail = _compact_text(
+            alert_ann.get("summary") or alert_ann.get("description") or "", 220
+        )
+        lines.append(f"• <b>{esc(name)}</b>" + (f" — {esc(detail)}" if detail else ""))
+    if first:
+        key_bits = []
+        for key in ("project", "env", "job", "service", "instance"):
+            value = labels.get(key)
+            if value is not None and str(value).strip():
+                key_bits.append(f"<b>{esc(key)}</b>: {esc(value)}")
+        if key_bits:
+            lines.append(" · ".join(key_bits[:4]))
+    url = (
+        first.get("dashboardURL")
+        or first.get("panelURL")
+        or first.get("generatorURL")
+        or data.get("externalURL")
+        or "https://grafana.kosmosys.work"
+    )
+    lines.append(f'<a href="{esc(url)}">Abrir en Grafana</a>')
+    return "\n".join(lines)[:4000]
 
 
 def format_plane(data: dict) -> str:
@@ -627,19 +943,10 @@ def _render_structured(data: dict):
     if sum(1 for button in rendered_buttons if button["type"] == "callback") > 1:
         raise PayloadError("at most one callback button is allowed")
 
-    icon = {
-        "SUCCESS": "✅",
-        "FAILURE": "🚨",
-        "ERROR": "🚨",
-        "APPROVAL": "⏳",
-        "UNSTABLE": "⚠️",
-        "WARNING": "⚠️",
-    }.get(status.upper(), "🔔")
-    lines = [f"{icon} <b>{esc(title)}</b>"]
+    lines = [f"{_status_icon(status)} <b>{esc(title)}</b>"]
     if summary:
-        lines.append(esc(summary))
-    for label, value in rendered_fields:
-        lines.append(f"• <b>{esc(label)}</b>: {esc(value)}")
+        lines.append(_compact_text(summary, 1400))
+    lines.extend(_field_lines(rendered_fields, limit=12))
     text = "\n".join(lines)[:4000]
     return text, rendered_buttons
 
@@ -657,6 +964,69 @@ def render_webhook(route: str, data):
 INTERACTION_CONSUMER_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 INTERACTION_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._:@-]{1,200}$")
 INTERACTION_OPTION_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,64}$")
+INTERACTION_CALLBACK_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
+CLIENT_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{1,63}$")
+CLIENT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{1,63}-[0-9a-f]{32}$")
+
+
+class EventHub:
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._subscribers = {}
+
+    def subscribe(self, consumer: str):
+        q = queue.Queue(maxsize=64)
+        with self._lock:
+            self._subscribers.setdefault(consumer, set()).add(q)
+        return q
+
+    def unsubscribe(self, consumer: str, q) -> None:
+        with self._lock:
+            subscribers = self._subscribers.get(consumer)
+            if subscribers is not None:
+                subscribers.discard(q)
+                if not subscribers:
+                    self._subscribers.pop(consumer, None)
+
+    def publish(self, consumer: str, event: dict) -> None:
+        with self._lock:
+            subscribers = list(self._subscribers.get(consumer, ()))
+        for q in subscribers:
+            try:
+                q.put_nowait(event)
+            except queue.Full:
+                pass
+
+
+def get_hub() -> EventHub:
+    global HUB
+    if HUB is None:
+        with _init_lock:
+            if HUB is None:
+                HUB = EventHub()
+    return HUB
+
+
+def _publish_response_wake(event, interaction) -> None:
+    if not isinstance(event, dict) or not isinstance(interaction, dict):
+        return
+    client_id = interaction.get("client_id") or interaction.get("consumer")
+    if not client_id:
+        return
+    try:
+        get_hub().publish(
+            client_id,
+            {
+                "type": "response_available",
+                "response_id": event.get("response_id"),
+                "request_id": event.get("request_id"),
+                "client_id": client_id,
+                "callback_id": event.get("callback_id"),
+                "kind": event.get("kind"),
+            },
+        )
+    except Exception:
+        pass
 
 
 def _render_interaction_message(message: dict):
@@ -714,19 +1084,10 @@ def _render_interaction_message(message: dict):
         label = _button_label(button.get("label"))
         url = _validate_button_url(button.get("url"))
         url_buttons.append((label, url))
-    icon = {
-        "SUCCESS": "✅",
-        "FAILURE": "🚨",
-        "ERROR": "🚨",
-        "APPROVAL": "⏳",
-        "UNSTABLE": "⚠️",
-        "WARNING": "⚠️",
-    }.get(status.upper(), "🔔")
-    lines = [f"{icon} <b>{esc(title)}</b>"]
+    lines = [f"{_status_icon(status)} <b>{esc(title)}</b>"]
     if summary:
-        lines.append(esc(summary))
-    for label, value in rendered_fields:
-        lines.append(f"• <b>{esc(label)}</b>: {esc(value)}")
+        lines.append(_compact_text(summary, 1400))
+    lines.extend(_field_lines(rendered_fields, limit=12))
     return "\n".join(lines)[:4000], url_buttons
 
 
@@ -787,23 +1148,8 @@ def validate_interaction_response(response) -> dict:
     return spec
 
 
-def parse_api_tokens() -> dict:
-    raw = secret_value("NOTIFY_API_TOKENS")
-    mapping = {}
-    if raw:
-        try:
-            data = json.loads(raw)
-        except Exception:
-            data = None
-        if isinstance(data, dict):
-            for consumer, token in data.items():
-                if isinstance(consumer, str) and isinstance(token, str) and token:
-                    mapping[consumer] = token
-    if not mapping:
-        single = secret_value("NOTIFY_API_TOKEN")
-        if single:
-            mapping["*"] = single
-    return mapping
+def api_token_configured() -> bool:
+    return bool(secret_value("NOTIFY_API_TOKEN"))
 
 
 class QueueFull(Exception):
@@ -1614,7 +1960,7 @@ class JenkinsClient:
         if status in (401, 403):
             return False, f"Jenkins rechazo autenticacion/permisos (HTTP {status})"
         if status == 404:
-            return False, "Input de Jenkins no encontrado o aun no activo (HTTP 404)"
+            return False, "El pipeline ya no esta esperando (detenido o finalizado); no se ejecuto ninguna instruccion"
         excerpt = _redact(body.strip())[:200]
         message = f"Jenkins rechazo la aprobacion (HTTP {status})"
         if excerpt:
@@ -1905,6 +2251,7 @@ class CallbackPoller:
             return
         event, reason, interaction = self.interactions.submit_choice_response(token, user_id, now)
         if reason == "ok":
+            _publish_response_wake(event, interaction)
             label = event.get("option_label") or event.get("option_id") if event else ""
             self._edit_interaction_answered(
                 interaction, f"✅ <b>Respuesta:</b> {esc(label)}"
@@ -1963,6 +2310,7 @@ class CallbackPoller:
             request_id, text, user_id, now
         )
         if reason == "ok":
+            _publish_response_wake(event, interaction)
             self._edit_interaction_answered(interaction, "✅ <b>Respuesta recibida</b>")
             _log(f"interaction answered request_id={request_id} kind=text")
             return True
@@ -2178,7 +2526,11 @@ class Handler(BaseHTTPRequestHandler):
                 current_setting("jenkins_api_user")
                 and current_setting("jenkins_api_token")
             )
-            api_configured = bool(parse_api_tokens())
+            api_configured = api_token_configured()
+            plane_broker_configured = bool(
+                secret_value("PLANE_BROKER_AGENT_TOKEN")
+                and secret_value("PLANE_BROKER_CI_TOKEN")
+            )
             body = {
                 "status": "ok",
                 "queue_depth": depth,
@@ -2191,6 +2543,7 @@ class Handler(BaseHTTPRequestHandler):
                 "poller_last_error": _redact(poller_last_error) if poller_last_error else None,
                 "approval_configured": approval_configured,
                 "api_configured": api_configured,
+                "plane_broker_configured": plane_broker_configured,
                 "pending_actions": pending_actions,
                 "pending_interactions": pending_interactions,
                 "secrets_loaded": bool(secrets_loaded),
@@ -2210,6 +2563,7 @@ class Handler(BaseHTTPRequestHandler):
                 "poller_last_error": None,
                 "approval_configured": False,
                 "api_configured": False,
+                "plane_broker_configured": False,
                 "pending_actions": 0,
                 "pending_interactions": 0,
                 "secrets_loaded": False,
@@ -2218,26 +2572,29 @@ class Handler(BaseHTTPRequestHandler):
             }
         self._reply(200, body)
 
-    def _api_consumers(self):
+    def _api_token_ok(self) -> bool:
         header = self.headers.get("Authorization") or ""
         if not header.startswith("Bearer "):
-            return None
+            return False
         token = header[7:].strip()
-        if not token:
+        expected = secret_value("NOTIFY_API_TOKEN")
+        if not token or not expected:
+            return False
+        return hmac.compare_digest(token.encode("utf-8"), expected.encode("utf-8"))
+
+    def _require_api_client(self):
+        if not self._api_token_ok():
+            self._reply(401, {"error": "unauthorized"})
             return None
-        mapping = parse_api_tokens()
-        if not mapping:
+        client_id = (self.headers.get("X-Notify-Client-Id") or "").strip()
+        if not CLIENT_ID_RE.fullmatch(client_id):
+            self._reply(401, {"error": "client identity required"})
             return None
-        if "*" in mapping and hmac.compare_digest(token.encode("utf-8"), mapping["*"].encode("utf-8")):
-            return "*"
-        matches = {
-            consumer
-            for consumer, expected in mapping.items()
-            if consumer != "*"
-            and expected
-            and hmac.compare_digest(token.encode("utf-8"), expected.encode("utf-8"))
-        }
-        return matches or None
+        client = get_interactions().get_client(client_id)
+        if not client or client.get("status") != "active":
+            self._reply(401, {"error": "invalid client"})
+            return None
+        return client
 
     def _read_api_json(self):
         try:
@@ -2261,6 +2618,50 @@ class Handler(BaseHTTPRequestHandler):
             return None
         return data
 
+    def _plane_broker_role(self) -> str:
+        header = self.headers.get("Authorization") or ""
+        if not header.startswith("Bearer "):
+            return ""
+        token = header[7:].strip()
+        if not token:
+            return ""
+        for role, secret_name in (
+            ("agent", "PLANE_BROKER_AGENT_TOKEN"),
+            ("ci", "PLANE_BROKER_CI_TOKEN"),
+        ):
+            expected = secret_value(secret_name)
+            if expected and hmac.compare_digest(token.encode("utf-8"), expected.encode("utf-8")):
+                return role
+        return ""
+
+    def _handle_plane_broker_post(self, parsed):
+        if parsed.path != PLANE_BROKER_PATH:
+            self._drain_api_body()
+            self._reply(404, {"error": "not found"})
+            return
+        role = self._plane_broker_role()
+        if not role:
+            self._drain_api_body()
+            self._reply(401, {"error": "unauthorized"})
+            return
+        data = self._read_api_json()
+        if data is None:
+            return
+        event = str(data.get("event") or "").strip().lower()
+        try:
+            status, body = _plane_broker_post_comments(event, data, role)
+        except PermissionError:
+            self._reply(403, {"error": "event not allowed for token role"})
+            return
+        except ValueError as exc:
+            self._reply(400, {"error": str(exc)})
+            return
+        except Exception as exc:
+            self.log_message("ERROR plane broker: %s", _redact(exc))
+            self._reply(502, {"error": "plane broker error"})
+            return
+        self._reply(status, body)
+
     def _drain_api_body(self):
         try:
             length = int(self.headers.get("Content-Length", "0"))
@@ -2269,22 +2670,39 @@ class Handler(BaseHTTPRequestHandler):
         if 0 < length <= 262144:
             self.rfile.read(length)
 
-    def _api_create_interaction(self):
-        consumers = self._api_consumers()
-        if consumers is None:
+    def _api_register_client(self):
+        if not self._api_token_ok():
             self._drain_api_body()
             self._reply(401, {"error": "unauthorized"})
             return
         body = self._read_api_json()
         if body is None:
             return
-        consumer = body.get("consumer")
-        if not isinstance(consumer, str) or not INTERACTION_CONSUMER_RE.fullmatch(consumer):
-            self._reply(400, {"error": "invalid consumer"})
+        name = body.get("name")
+        if not isinstance(name, str) or not CLIENT_NAME_RE.fullmatch(name):
+            self._reply(400, {"error": "invalid client name"})
             return
-        if consumers != "*" and consumer not in consumers:
-            self._reply(403, {"error": "forbidden"})
+        try:
+            client, created = get_interactions().register_client(name, time.time())
+        except Exception:
+            self._reply(503, {"error": "client store unavailable"})
             return
+        self._reply(201 if created else 200, {
+            "ok": True,
+            "created": bool(created),
+            "client_id": client["client_id"],
+            "client": client,
+        })
+
+    def _api_create_interaction(self):
+        client = self._require_api_client()
+        if client is None:
+            self._drain_api_body()
+            return
+        body = self._read_api_json()
+        if body is None:
+            return
+        client_id = client["client_id"]
         chat_id = secret_value("TELEGRAM_CHAT_ID")
         if not secret_value("TELEGRAM_BOT_TOKEN") or not chat_id:
             self._reply(503, {"error": "telegram not configured"})
@@ -2301,6 +2719,11 @@ class Handler(BaseHTTPRequestHandler):
         if not isinstance(request_id, str) or not INTERACTION_REQUEST_ID_RE.fullmatch(request_id):
             self._reply(400, {"error": "invalid request_id"})
             return
+        callback_id = body.get("callback_id")
+        if callback_id is not None:
+            if not isinstance(callback_id, str) or not INTERACTION_CALLBACK_ID_RE.fullmatch(callback_id):
+                self._reply(400, {"error": "invalid callback_id"})
+                return
         prompt = spec.get("prompt") or ""
         if prompt:
             text = (text + "\n" + esc(prompt))[:4000]
@@ -2314,16 +2737,17 @@ class Handler(BaseHTTPRequestHandler):
         store = get_interactions()
         try:
             record, created, tokens = store.create_interaction(
-                consumer,
+                client_id,
                 request_id,
                 text,
                 spec,
                 chat_id,
                 now,
                 expires_at,
+                callback_id=callback_id,
             )
         except InteractionConflict:
-            self._reply(409, {"error": "request_id owned by another consumer"})
+            self._reply(409, {"error": "request_id owned by another client"})
             return
         except Exception as exc:
             self._reply(503, {"error": "interaction store unavailable"})
@@ -2376,9 +2800,9 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             pass
         self.log_message(
-            "interaction queued request_id=%s consumer=%s type=%s text_len=%d",
+            "interaction queued request_id=%s client_id=%s type=%s text_len=%d",
             request_id,
-            consumer,
+            client_id,
             spec["type"],
             len(text),
         )
@@ -2392,20 +2816,20 @@ class Handler(BaseHTTPRequestHandler):
         })
 
     def _api_cancel_interaction(self, request_id: str):
-        self._drain_api_body()
-        consumers = self._api_consumers()
-        if consumers is None:
-            self._reply(401, {"error": "unauthorized"})
+        client = self._require_api_client()
+        if client is None:
+            self._drain_api_body()
             return
+        client_id = client["client_id"]
         store = get_interactions()
         record = store.get_interaction(request_id, now=time.time())
         if record is None:
             self._reply(404, {"error": "not found"})
             return
-        if consumers != "*" and record["consumer"] not in consumers:
+        if record["client_id"] != client_id:
             self._reply(403, {"error": "forbidden"})
             return
-        updated, result = store.cancel_interaction(request_id, record["consumer"], time.time())
+        updated, result = store.cancel_interaction(request_id, client_id, time.time())
         if updated is None:
             self._reply(404, {"error": "not found"})
             return
@@ -2416,11 +2840,11 @@ class Handler(BaseHTTPRequestHandler):
         return
 
     def _api_ack_response(self, response_id: str, action: str):
-        consumers = self._api_consumers()
-        if consumers is None:
+        client = self._require_api_client()
+        if client is None:
             self._drain_api_body()
-            self._reply(401, {"error": "unauthorized"})
             return
+        client_id = client["client_id"]
         body = self._read_api_json()
         if body is None:
             return
@@ -2433,16 +2857,16 @@ class Handler(BaseHTTPRequestHandler):
         if response is None:
             self._reply(404, {"error": "not found"})
             return
-        if consumers != "*" and response["consumer"] not in consumers:
+        if response["client_id"] != client_id:
             self._reply(403, {"error": "forbidden"})
             return
         if action == "ack":
             result = store.ack_response(
-                response_id, response["consumer"], lease_token, time.time()
+                response_id, client_id, lease_token, time.time()
             )
         else:
             result = store.nack_response(
-                response_id, response["consumer"], lease_token, time.time()
+                response_id, client_id, lease_token, time.time()
             )
         if result in ("ok", "acknowledged"):
             self._reply(200, {"ok": True, "response_id": response_id, "status": result})
@@ -2460,6 +2884,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def _handle_notify_api_post(self, parsed) -> bool:
         path = parsed.path
+        if path == "/notify-api/v1/clients/register":
+            self._api_register_client()
+            return True
         if path == "/notify-api/v1/interactions":
             self._api_create_interaction()
             return True
@@ -2475,28 +2902,54 @@ class Handler(BaseHTTPRequestHandler):
         self._reply(404, {"error": "not found"})
         return True
 
+    def _stream_notify_events(self, client_id: str):
+        hub = get_hub()
+        subscriber = hub.subscribe(client_id)
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "keep-alive")
+            self.send_header("X-Accel-Buffering", "no")
+            self.end_headers()
+            self.wfile.write(b": connected\n\n")
+            self.wfile.flush()
+            while True:
+                try:
+                    event = subscriber.get(timeout=10)
+                except queue.Empty:
+                    self.wfile.write(b": keepalive\n\n")
+                    self.wfile.flush()
+                    continue
+                if not isinstance(event, dict):
+                    continue
+                data = json.dumps(event, separators=(",", ":")).encode("utf-8")
+                name = str(event.get("type") or "message").encode("ascii", errors="ignore")
+                self.wfile.write(b"event: " + name + b"\ndata: " + data + b"\n\n")
+                self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+        finally:
+            hub.unsubscribe(client_id, subscriber)
+
     def _handle_notify_api_get(self, parsed):
         path = parsed.path
         query = urllib.parse.parse_qs(parsed.query)
-        consumers = self._api_consumers()
-        if consumers is None:
-            self._reply(401, {"error": "unauthorized"})
+        client = self._require_api_client()
+        if client is None:
+            return
+        client_id = client["client_id"]
+        if path == "/notify-api/v1/events":
+            self._stream_notify_events(client_id)
             return
         if path == "/notify-api/v1/interactions":
-            consumer = (query.get("consumer") or [""])[0]
-            if not INTERACTION_CONSUMER_RE.fullmatch(consumer):
-                self._reply(400, {"error": "invalid consumer"})
-                return
-            if consumers != "*" and consumer not in consumers:
-                self._reply(403, {"error": "forbidden"})
-                return
             state = (query.get("state") or ["open"])[0]
             try:
                 limit = int((query.get("limit") or ["100"])[0])
             except ValueError:
                 limit = 100
             items = get_interactions().list_interactions(
-                consumer, state, limit, now=time.time()
+                client_id, state, limit, now=time.time()
             )
             self._reply(200, {"ok": True, "interactions": items})
             return
@@ -2510,20 +2963,13 @@ class Handler(BaseHTTPRequestHandler):
             if record is None:
                 self._reply(404, {"error": "not found"})
                 return
-            if consumers != "*" and record["consumer"] not in consumers:
+            if record["client_id"] != client_id:
                 self._reply(403, {"error": "forbidden"})
                 return
             self._reply(200, {"ok": True, "interaction": record})
             return
 
         if path == "/notify-api/v1/responses/next":
-            consumer = (query.get("consumer") or [""])[0]
-            if not INTERACTION_CONSUMER_RE.fullmatch(consumer):
-                self._reply(400, {"error": "invalid consumer"})
-                return
-            if consumers != "*" and consumer not in consumers:
-                self._reply(403, {"error": "forbidden"})
-                return
             try:
                 wait = max(0.0, min(float((query.get("wait") or ["0"])[0]), 30.0))
             except ValueError:
@@ -2541,7 +2987,7 @@ class Handler(BaseHTTPRequestHandler):
             events = []
             while True:
                 events = store.claim_responses(
-                    consumer, lease_seconds, limit, time.time()
+                    client_id, lease_seconds, limit, time.time()
                 )
                 if events or time.time() >= deadline or wait <= 0:
                     break
@@ -2551,9 +2997,39 @@ class Handler(BaseHTTPRequestHandler):
 
         self._reply(404, {"error": "not found"})
 
+    def _serve_file_bytes(self, path: str, content_type: str):
+        try:
+            with open(path, "rb") as fh:
+                raw = fh.read()
+        except OSError:
+            self._reply(404, {"error": "not found"})
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def _serve_install_script(self):
+        self._serve_file_bytes(INSTALL_SCRIPT_PATH, "text/x-shellscript; charset=utf-8")
+
+    def _serve_client_file(self, name: str):
+        filename = CLIENT_FILES.get(name)
+        if filename is None:
+            self._reply(404, {"error": "not found"})
+            return
+        self._serve_file_bytes(os.path.join(os.path.dirname(__file__), filename), "text/plain; charset=utf-8")
+
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
+        if path == "/install.sh":
+            self._serve_install_script()
+            return
+        if path.startswith("/notify-api/v1/client/"):
+            self._serve_client_file(path[len("/notify-api/v1/client/"):])
+            return
         if path.startswith("/notify-api/v1/"):
             self._handle_notify_api_get(parsed)
             return
@@ -2612,6 +3088,10 @@ class Handler(BaseHTTPRequestHandler):
 
         if parsed.path == "/internal/plane-key":
             self._deliver_plane_key()
+            return
+
+        if parsed.path.startswith("/plane-broker/"):
+            self._handle_plane_broker_post(parsed)
             return
 
         if parsed.path.startswith("/notify-api/v1/") and self._handle_notify_api_post(parsed):

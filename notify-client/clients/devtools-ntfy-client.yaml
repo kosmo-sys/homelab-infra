@@ -1,0 +1,22 @@
+# Client for devtools on dev-agents (separate identity from the Plane client).
+# Copy/provision into the devtools consumer container at
+# /etc/notify-client/clients.d/devtools-ntfy-client.yaml
+client:
+  name: devtools-ntfy-client
+  router_url: https://plane.kosmosys.work
+  state_path: /var/lib/notify-client/devtools-ntfy-client/client-id
+  token_env: NOTIFY_API_TOKEN
+  allowed_http_hosts: []
+  poll_wait: 25
+  poll_fallback_seconds: 30
+  reconnect_seconds: 2
+  lease_seconds: 60
+  stream_timeout: 20
+
+actions:
+  # Example:
+  # trigger-webhook:
+  #   type: webhook
+  #   url: https://hooks.kosmosys.work/devtools/event
+  #   method: POST
+  #   timeout: 10

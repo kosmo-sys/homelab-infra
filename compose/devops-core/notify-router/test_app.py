@@ -2,7 +2,9 @@
 import base64
 import json
 import os
+import sqlite3
 import stat
+import sys
 import tempfile
 import threading
 import time
@@ -13,6 +15,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import app
+import notify_agent
 import notify_client
 import notify_secrets
 
@@ -157,7 +160,14 @@ class NotifyRouterTests(unittest.TestCase):
             "TELEGRAM_CHAT_ID": self.chat_id,
             "TELEGRAM_WEBHOOK_SHARED_SECRET": self.secret,
             "TELEGRAM_ALLOWED_USER_IDS": self.allowed_user_id,
+            "NOTIFY_API_TOKEN": "api-token-secret",
+            "PLANE_BROKER_AGENT_TOKEN": "plane-agent-token-secret",
+            "PLANE_BROKER_CI_TOKEN": "plane-ci-token-secret",
         })
+        self.client, _ = self.interactions.register_client("plane-controller", 1000.0)
+        self.client_id = self.client["client_id"]
+        self.other_client, _ = self.interactions.register_client("other-client", 1000.0)
+        self.other_client_id = self.other_client["client_id"]
         self.sent = []
         self.worker = app.RetryWorker(
             self.queue,
@@ -184,6 +194,7 @@ class NotifyRouterTests(unittest.TestCase):
             "ACTIONS",
             "INTERACTIONS",
             "POLLER",
+            "HUB",
             "JENKINS_INTERNAL_URL",
             "ALLOWED_URL_HOSTS",
             "PLANE_WORKSPACE",
@@ -200,6 +211,7 @@ class NotifyRouterTests(unittest.TestCase):
         app.ACTIONS = self.actions
         app.INTERACTIONS = self.interactions
         app.POLLER = self.poller
+        app.HUB = app.EventHub()
         app.JENKINS_INTERNAL_URL = "http://127.0.0.1:1"
         app.ALLOWED_URL_HOSTS = ("jenkins.kosmosys.work", "grafana.kosmosys.work", "plane.kosmosys.work")
         app.PLANE_WORKSPACE = "homelab"
@@ -255,11 +267,14 @@ class NotifyRouterTests(unittest.TestCase):
             headers["X-Webhook-Token"] = token
         return headers
 
-    def api_headers(self, token="api-token-secret"):
-        return {
+    def api_headers(self, token="api-token-secret", client_id=None):
+        headers = {
             "Content-Type": "application/json",
             "Authorization": f"Bearer {token}",
         }
+        if client_id is not False:
+            headers["X-Notify-Client-Id"] = client_id or self.client_id
+        return headers
 
     def test_enqueue_writes_persistent_json_file_and_returns_success(self):
         status, body = self.http_request(
@@ -484,7 +499,7 @@ class NotifyRouterTests(unittest.TestCase):
             "JENKINS_API_USER": "health-jenkins-user",
             "JENKINS_API_TOKEN": "health-jenkins-token",
             "TELEGRAM_ALLOWED_USER_IDS": "111",
-            "NOTIFY_API_TOKENS": '{"plane-controller":"health-api-token"}',
+            "NOTIFY_API_TOKEN": "api-token-secret",
         })
         self.actions.create(
             "jenkins_input_proceed",
@@ -497,7 +512,7 @@ class NotifyRouterTests(unittest.TestCase):
             now=1000.0,
         )
         self.interactions.create_interaction(
-            "plane-controller",
+            self.client_id,
             "health-request",
             "pending interaction",
             {"type": "none"},
@@ -623,6 +638,112 @@ class NotifyRouterTests(unittest.TestCase):
         status, body = self.http_request("GET", "/_ro/health")
         self.assertEqual(status, 200)
         self.assertEqual(body, {"ok": True, "workspace": "homelab"})
+
+    def test_plane_broker_comments_with_role_auth_and_idempotency(self):
+        original = app.plane_request
+        self.addCleanup(setattr, app, "plane_request", original)
+        calls = []
+        comments = []
+
+        def fake_plane_request(method, path, payload=None):
+            calls.append((method, path, payload))
+            if method == "GET" and path == "/api/v1/workspaces/homelab/issues/ABC-123/":
+                return 200, {"id": "issue-uuid", "project": "project-uuid"}
+            base = "/api/v1/workspaces/homelab/projects/project-uuid"
+            if method == "GET" and path.startswith(base + "/work-items/issue-uuid/comments/"):
+                return 404, {"error": "not found"}
+            if method == "GET" and path == base + "/issues/issue-uuid/comments/":
+                return 200, {"results": comments}
+            if method == "POST" and path == base + "/work-items/issue-uuid/comments/":
+                comments.append({"comment_html": (payload or {}).get("comment_html", "")})
+                return 201, {"id": "comment-uuid"}
+            return 404, {"error": "unexpected"}
+
+        app.plane_request = fake_plane_request
+        endpoint = "/plane-broker/v1/ci-alert/comment"
+        payload = {
+            "event": "claimed",
+            "event_id": "claim:17:agent-1:2026-12-30T12:00:00Z",
+            "plane_refs": ["abc-123"],
+            "gitlab_project": "homelab/app-demo",
+            "gitlab_issue_iid": 17,
+            "gitlab_issue_url": "https://gitlab.kosmosys.work/homelab/app-demo/-/issues/17",
+            "gitlab_issue_title": "CI-Fast fallo en dev",
+            "branch": "dev",
+            "agent": "agent-1",
+            "ttl": "30m",
+        }
+
+        status, body = self.http_request("POST", endpoint, payload)
+        self.assertEqual(status, 401)
+        self.assertEqual(calls, [])
+
+        status, body = self.http_request(
+            "POST",
+            endpoint,
+            payload,
+            {"Authorization": "Bearer plane-agent-token-secret"},
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(body["ok"])
+        self.assertEqual(body["posted"][0]["plane_ref"], "ABC-123")
+        self.assertEqual(len(comments), 1)
+        comment = comments[0]["comment_html"]
+        self.assertIn("[agent:agent-1] Reclamo alerta CI-Fast #17", comment)
+        self.assertIn("TTL", comment)
+        self.assertIn("plane-broker:claim:17:agent-1:2026-12-30T12:00:00Z", comment)
+        self.assertNotIn("plane-agent-token-secret", json.dumps(body))
+
+        status, body = self.http_request(
+            "POST",
+            endpoint,
+            payload,
+            {"Authorization": "Bearer plane-agent-token-secret"},
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(body["ok"])
+        self.assertEqual(len(body["duplicates"]), 1)
+        self.assertEqual(len(comments), 1)
+
+        status, body = self.http_request(
+            "POST",
+            endpoint,
+            dict(payload, event="failed", event_id="ci:17:failed:123"),
+            {"Authorization": "Bearer plane-agent-token-secret"},
+        )
+        self.assertEqual(status, 403)
+
+        status, body = self.http_request(
+            "POST",
+            endpoint,
+            {
+                "event": "failed",
+                "event_id": "ci:17:failed:123",
+                "plane_refs": ["ABC-123"],
+                "gitlab_issue_iid": 17,
+                "gitlab_issue_url": "https://gitlab.kosmosys.work/homelab/app-demo/-/issues/17",
+                "build_number": 123,
+                "build_url": "https://jenkins.kosmosys.work/job/apps/job/demo/job/ci-fast/123/",
+                "branch": "dev",
+                "commit": "abcdef123456",
+                "stage": "Lint & Test",
+            },
+            {"Authorization": "Bearer plane-ci-token-secret"},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(len(comments), 2)
+        ci_comment = comments[1]["comment_html"]
+        self.assertIn("[ci-fast] CI-Fast fallo en dev", ci_comment)
+        self.assertIn("build", ci_comment.lower())
+        self.assertIn("Lint &amp; Test", ci_comment)
+
+        status, body = self.http_request(
+            "POST",
+            endpoint,
+            {"event": "claimed", "event_id": "x", "plane_refs": ["bad"], "gitlab_issue_iid": 1},
+            {"Authorization": "Bearer plane-agent-token-secret"},
+        )
+        self.assertEqual(status, 400)
 
     def test_send_telegram_fake_http_server_and_429_parsing(self):
         fake = ThreadingHTTPServer(("127.0.0.1", 0), FakeTelegramHandler)
@@ -1177,14 +1298,7 @@ class NotifyRouterTests(unittest.TestCase):
         self.assertNotIn(token, message)
 
     def test_interactions_api_choice_flow_claim_ack_and_auth(self):
-        self.secrets.update({
-            "NOTIFY_API_TOKENS": json.dumps({
-                "plane-controller": "api-token-secret",
-                "other-consumer": "other-token-secret",
-            })
-        })
         payload = {
-            "consumer": "plane-controller",
             "request_id": "plane:issue-123:choice",
             "message": {
                 "title": "Choose an environment",
@@ -1221,9 +1335,9 @@ class NotifyRouterTests(unittest.TestCase):
             "POST",
             "/notify-api/v1/interactions",
             payload,
-            self.api_headers("other-token-secret"),
+            self.api_headers(client_id=False),
         )
-        self.assertEqual(status, 403)
+        self.assertEqual(status, 401)
 
         status, body = self.http_request(
             "POST",
@@ -1313,12 +1427,12 @@ class NotifyRouterTests(unittest.TestCase):
 
         status, _ = self.http_request(
             "GET",
-            "/notify-api/v1/responses/next?consumer=plane-controller&wait=0&limit=1",
+            "/notify-api/v1/responses/next?wait=0&limit=1",
         )
         self.assertEqual(status, 401)
         status, claimed = self.http_request(
             "GET",
-            "/notify-api/v1/responses/next?consumer=plane-controller&wait=0&lease_seconds=30&limit=1",
+            "/notify-api/v1/responses/next?wait=0&lease_seconds=30&limit=1",
             headers=self.api_headers(),
         )
         self.assertEqual(status, 200)
@@ -1335,7 +1449,7 @@ class NotifyRouterTests(unittest.TestCase):
             "POST",
             f"/notify-api/v1/responses/{response_id}/ack",
             {"lease_token": lease_token},
-            self.api_headers("other-token-secret"),
+            self.api_headers(client_id=self.other_client_id),
         )
         self.assertEqual(status, 403)
         status, ack_body = self.http_request(
@@ -1355,7 +1469,7 @@ class NotifyRouterTests(unittest.TestCase):
         self.assertEqual(ack_body["status"], "ok")
         status, claimed_again = self.http_request(
             "GET",
-            "/notify-api/v1/responses/next?consumer=plane-controller&wait=0&limit=1",
+            "/notify-api/v1/responses/next?wait=0&limit=1",
             headers=self.api_headers(),
         )
         self.assertEqual(status, 200)
@@ -1369,6 +1483,19 @@ class NotifyRouterTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(detail["interaction"]["status"], "answered")
         self.assertEqual(len(detail["interaction"]["responses"]), 1)
+        status, _ = self.http_request(
+            "GET",
+            f"/notify-api/v1/interactions/{urllib.parse.quote(request_id, safe='')}",
+            headers=self.api_headers(client_id=self.other_client_id),
+        )
+        self.assertEqual(status, 403)
+        status, other_list = self.http_request(
+            "GET",
+            "/notify-api/v1/interactions?state=open",
+            headers=self.api_headers(client_id=self.other_client_id),
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(other_list["interactions"], [])
 
         status, cancelled = self.http_request(
             "POST",
@@ -1379,17 +1506,10 @@ class NotifyRouterTests(unittest.TestCase):
         self.assertEqual(status, 404)
 
     def test_interactions_api_cancel_and_validation(self):
-        self.secrets.update({
-            "NOTIFY_API_TOKENS": json.dumps({
-                "plane-controller": "api-token-secret",
-                "other-consumer": "other-token-secret",
-            })
-        })
         status, body = self.http_request(
             "POST",
             "/notify-api/v1/interactions",
             {
-                "consumer": "plane-controller",
                 "request_id": "cancel-me",
                 "message": {"title": "Cancel me"},
                 "response": {"type": "none"},
@@ -1402,7 +1522,7 @@ class NotifyRouterTests(unittest.TestCase):
             "POST",
             "/notify-api/v1/interactions/cancel-me/cancel",
             {},
-            self.api_headers("other-token-secret"),
+            self.api_headers(client_id=self.other_client_id),
         )
         self.assertEqual(status, 403)
         status, body = self.http_request(
@@ -1418,7 +1538,6 @@ class NotifyRouterTests(unittest.TestCase):
             "POST",
             "/notify-api/v1/interactions",
             {
-                "consumer": "plane-controller",
                 "request_id": "bad-type",
                 "message": {"title": "Bad"},
                 "response": {"type": "form"},
@@ -1430,7 +1549,6 @@ class NotifyRouterTests(unittest.TestCase):
             "POST",
             "/notify-api/v1/interactions",
             {
-                "consumer": "plane-controller",
                 "request_id": "bad-options",
                 "message": {"title": "Bad"},
                 "response": {
@@ -1444,11 +1562,7 @@ class NotifyRouterTests(unittest.TestCase):
         self.assertEqual(status, 400)
 
     def test_interaction_text_reply_flow_and_authorization(self):
-        self.secrets.update({
-            "NOTIFY_API_TOKENS": json.dumps({"plane-controller": "api-token-secret"})
-        })
         payload = {
-            "consumer": "plane-controller",
             "request_id": "plane:issue-123:text",
             "message": {
                 "title": "Ticket needs input",
@@ -1537,7 +1651,7 @@ class NotifyRouterTests(unittest.TestCase):
 
         status, claimed = self.http_request(
             "GET",
-            "/notify-api/v1/responses/next?consumer=plane-controller&wait=0&lease_seconds=30&limit=1",
+            "/notify-api/v1/responses/next?wait=0&lease_seconds=30&limit=1",
             headers=self.api_headers(),
         )
         self.assertEqual(status, 200)
@@ -1550,7 +1664,7 @@ class NotifyRouterTests(unittest.TestCase):
     def test_interaction_store_lease_expiry_nack_and_ack(self):
         store = self.interactions
         record, created, _ = store.create_interaction(
-            "plane-controller",
+            self.client_id,
             "lease-request",
             "message",
             {"type": "text"},
@@ -1565,42 +1679,39 @@ class NotifyRouterTests(unittest.TestCase):
         )
         self.assertEqual(reason, "ok")
 
-        claimed = store.claim_responses("plane-controller", 5.0, 1, 1001.0)
+        claimed = store.claim_responses(self.client_id, 5.0, 1, 1001.0)
         self.assertEqual(len(claimed), 1)
         first_lease = claimed[0]["lease_token"]
         response_id = claimed[0]["response_id"]
-        self.assertEqual(store.claim_responses("plane-controller", 5.0, 1, 1003.0), [])
-        re_claimed = store.claim_responses("plane-controller", 5.0, 1, 1007.0)
+        self.assertEqual(store.claim_responses(self.client_id, 5.0, 1, 1003.0), [])
+        re_claimed = store.claim_responses(self.client_id, 5.0, 1, 1007.0)
         self.assertEqual(len(re_claimed), 1)
         second_lease = re_claimed[0]["lease_token"]
         self.assertNotEqual(first_lease, second_lease)
         self.assertEqual(
-            store.ack_response(response_id, "plane-controller", first_lease, 1007.0),
+            store.ack_response(response_id, self.client_id, first_lease, 1007.0),
             "lease_mismatch",
         )
         self.assertEqual(
-            store.nack_response(response_id, "plane-controller", second_lease, 1007.0),
+            store.nack_response(response_id, self.client_id, second_lease, 1007.0),
             "ok",
         )
-        third = store.claim_responses("plane-controller", 5.0, 1, 1008.0)
+        third = store.claim_responses(self.client_id, 5.0, 1, 1008.0)
         self.assertEqual(len(third), 1)
         third_lease = third[0]["lease_token"]
         self.assertEqual(
-            store.ack_response(response_id, "plane-controller", third_lease, 1008.0),
+            store.ack_response(response_id, self.client_id, third_lease, 1008.0),
             "ok",
         )
         self.assertEqual(
-            store.ack_response(response_id, "plane-controller", third_lease, 1008.0),
+            store.ack_response(response_id, self.client_id, third_lease, 1008.0),
             "acknowledged",
         )
 
     def test_notify_client_library_round_trip(self):
-        self.secrets.update({
-            "NOTIFY_API_TOKENS": json.dumps({"plane-controller": "api-token-secret"})
-        })
         client = notify_client.NotifyClient(
             f"http://127.0.0.1:{self.port}",
-            "plane-controller",
+            self.client_id,
             "api-token-secret",
         )
         created = client.create_interaction(
@@ -1644,6 +1755,301 @@ class NotifyRouterTests(unittest.TestCase):
         self.assertTrue(dummy["created"])
         cancelled = client.cancel_interaction("client-cancel")
         self.assertEqual(cancelled["interaction"]["status"], "cancelled")
+
+    def test_callback_id_persists_and_response_wake_is_published(self):
+        subscriber = app.get_hub().subscribe(self.client_id)
+        self.addCleanup(app.get_hub().unsubscribe, self.client_id, subscriber)
+        payload = {
+            "request_id": "plane:issue-123:callback",
+            "callback_id": "cb-123",
+            "message": {"title": "Callback test", "summary": "Reply please"},
+            "response": {"type": "text", "ttl_seconds": 3600},
+        }
+        status, body = self.http_request(
+            "POST", "/notify-api/v1/interactions", payload, self.api_headers()
+        )
+        self.assertEqual(status, 201)
+        self.assertEqual(body["interaction"]["callback_id"], "cb-123")
+        request_id = body["request_id"]
+
+        bad = dict(payload, request_id="bad-callback", callback_id="bad/id")
+        status, _ = self.http_request(
+            "POST", "/notify-api/v1/interactions", bad, self.api_headers()
+        )
+        self.assertEqual(status, 400)
+
+        self.interactions.mark_sent(request_id, 42, 1000.0)
+        batches = [[{
+            "update_id": 12,
+            "message": {
+                "message_id": 91,
+                "from": {"id": 111, "is_bot": False},
+                "chat": {"id": self.chat_id},
+                "text": "answer from telegram",
+                "reply_to_message": {"message_id": 42},
+            },
+        }]]
+
+        def api_call(method, update_payload, timeout=10):
+            if method == "getUpdates":
+                return batches.pop(0) if batches else []
+            return True
+
+        poller = app.CallbackPoller(
+            self.actions,
+            interactions=self.interactions,
+            api_call=api_call,
+            allowed_ids_provider=lambda: {"111"},
+            clock=lambda: 1000.5,
+            offset_path=os.path.join(self.tmp.name, "wake_offset"),
+        )
+        self.assertEqual(poller.poll_once(timeout=0, now=1000.5), 1)
+        wake = subscriber.get(timeout=1)
+        self.assertEqual(wake["type"], "response_available")
+        self.assertEqual(wake["request_id"], request_id)
+        self.assertEqual(wake["client_id"], self.client_id)
+        self.assertEqual(wake["callback_id"], "cb-123")
+
+        status, claimed = self.http_request(
+            "GET",
+            "/notify-api/v1/responses/next?wait=0&lease_seconds=30&limit=1",
+            headers=self.api_headers(),
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(claimed["responses"][0]["callback_id"], "cb-123")
+
+    def test_events_stream_auth_and_wake(self):
+        status, _ = self.http_request(
+            "GET", "/notify-api/v1/events"
+        )
+        self.assertEqual(status, 401)
+        status, _ = self.http_request(
+            "GET",
+            "/notify-api/v1/events",
+            headers=self.api_headers("wrong-token"),
+        )
+        self.assertEqual(status, 401)
+        status, _ = self.http_request(
+            "GET",
+            "/notify-api/v1/events",
+            headers=self.api_headers(client_id=False),
+        )
+        self.assertEqual(status, 401)
+
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}/notify-api/v1/events",
+            headers=self.api_headers(),
+            method="GET",
+        )
+        resp = urllib.request.urlopen(req, timeout=5)
+        try:
+            self.assertEqual(resp.readline().decode("utf-8").strip(), ": connected")
+            self.assertEqual(resp.readline().decode("utf-8").strip(), "")
+            app.get_hub().publish(
+                self.client_id,
+                {
+                    "type": "response_available",
+                    "response_id": "r1",
+                    "request_id": "req-1",
+                    "client_id": self.client_id,
+                    "callback_id": "cb-sse",
+                    "kind": "text",
+                },
+            )
+            self.assertEqual(
+                resp.readline().decode("utf-8").strip(),
+                "event: response_available",
+            )
+            data_line = resp.readline().decode("utf-8").strip()
+            self.assertTrue(data_line.startswith("data: "))
+            event = json.loads(data_line[6:])
+            self.assertEqual(event["callback_id"], "cb-sse")
+        finally:
+            resp.close()
+
+    def test_notify_agent_dispatches_callbacks_and_acks(self):
+        seen = []
+        state_path = os.path.join(self.tmp.name, "agent-client-id")
+        agent = notify_agent.NotifyAgent(
+            f"http://127.0.0.1:{self.port}",
+            "agent-tool",
+            "api-token-secret",
+            state_path=state_path,
+            callbacks={"cb-agent": lambda response: seen.append(response) or True},
+            poll_wait=0,
+            reconnect_seconds=0.1,
+        )
+        self.assertTrue(os.path.isfile(state_path))
+        self.assertTrue(agent.client_id.startswith("agent-tool-"))
+        with open(state_path, encoding="utf-8") as fh:
+            self.assertEqual(agent.client_id, fh.read().strip())
+        agent_again = notify_agent.NotifyAgent(
+            f"http://127.0.0.1:{self.port}",
+            "agent-tool",
+            "api-token-secret",
+            state_path=state_path,
+        )
+        self.assertEqual(agent_again.client_id, agent.client_id)
+        agent.register_action("cmd-ok", {
+            "type": "command",
+            "argv": [
+                sys.executable,
+                "-c",
+                "import sys; sys.stdin.read(); sys.exit(0)",
+            ],
+        })
+        self.assertTrue(agent._dispatch({"callback_id": "cmd-ok", "response_id": "r1"}))
+        created = agent.create_interaction(
+            {"title": "Agent test", "summary": "Reply please"},
+            response={"type": "text"},
+            request_id="agent-request",
+            callback_id="cb-agent",
+        )
+        self.assertTrue(created["created"])
+        self.assertEqual(created["interaction"]["callback_id"], "cb-agent")
+
+        worker = app.RetryWorker(
+            self.queue,
+            sender=lambda text, reply_markup=None: 61,
+            clock=lambda: 1000.0,
+            interactions=self.interactions,
+        )
+        self.assertEqual(worker.process_one(now=time.time() + 10), "sent")
+        event, reason, _ = self.interactions.submit_text_response(
+            "agent-request", "agent answer", 111, 1000.5
+        )
+        self.assertEqual(reason, "ok")
+        results = agent.process_once(wait=0)
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0]["status"], "acked")
+        self.assertEqual(seen[0]["callback_id"], "cb-agent")
+        self.assertEqual(seen[0]["text"], "agent answer")
+        with self.assertRaises(LookupError):
+            agent._dispatch({"callback_id": "missing"})
+
+    def test_interaction_store_migrates_old_schema_for_callback_id(self):
+        path = os.path.join(self.tmp.name, "legacy.db")
+        conn = sqlite3.connect(path)
+        conn.executescript(
+            """
+            CREATE TABLE interactions (
+                request_id TEXT PRIMARY KEY,
+                consumer TEXT NOT NULL,
+                message_text TEXT NOT NULL,
+                response_type TEXT NOT NULL,
+                response_spec_json TEXT NOT NULL,
+                status TEXT NOT NULL,
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL,
+                expires_at REAL NOT NULL,
+                sent_at REAL,
+                answered_at REAL,
+                chat_id TEXT,
+                message_id INTEGER
+            );
+            CREATE TABLE callback_tokens (
+                token TEXT PRIMARY KEY,
+                request_id TEXT NOT NULL,
+                option_id TEXT NOT NULL,
+                created_at REAL NOT NULL
+            );
+            CREATE TABLE reply_prompts (
+                chat_id TEXT NOT NULL,
+                message_id INTEGER NOT NULL,
+                request_id TEXT NOT NULL,
+                created_at REAL NOT NULL,
+                PRIMARY KEY (chat_id, message_id)
+            );
+            CREATE TABLE response_events (
+                response_id TEXT PRIMARY KEY,
+                request_id TEXT NOT NULL,
+                consumer TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                user_id TEXT NOT NULL,
+                received_at REAL NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                lease_owner TEXT,
+                lease_until REAL,
+                ack_at REAL,
+                attempts INTEGER NOT NULL DEFAULT 0
+            );
+            """
+        )
+        conn.commit()
+        conn.close()
+
+        store = app.InteractionStore(path)
+        self.addCleanup(store.close)
+        record, created, _ = store.create_interaction(
+            "plane-controller",
+            "legacy-request",
+            "message",
+            {"type": "text"},
+            self.chat_id,
+            1000.0,
+            2000.0,
+            callback_id="cb-migrated",
+        )
+        self.assertTrue(created)
+        self.assertEqual(record["callback_id"], "cb-migrated")
+
+    def test_grafana_webhook_rendering_is_concise_and_actionable(self):
+        rendered = app.render_webhook(
+            "/webhook/grafana",
+            {
+                "status": "firing",
+                "title": "[FIRING:1] High CPU",
+                "alerts": [{
+                    "status": "firing",
+                    "labels": {
+                        "alertname": "HighCpu",
+                        "severity": "warning",
+                        "project": "tasks",
+                        "env": "prod",
+                    },
+                    "annotations": {
+                        "summary": "CPU usage above 90% for 5m",
+                        "description": "node is hot",
+                    },
+                    "dashboardURL": "https://grafana.kosmosys.work/d/abc",
+                }],
+            },
+        )
+        text = rendered["text"]
+        self.assertIn("HighCpu", text)
+        self.assertIn("warning", text)
+        self.assertIn("CPU usage above 90% for 5m", text)
+        self.assertIn("project", text)
+        self.assertIn("Abrir en Grafana", text)
+        self.assertIn("https://grafana.kosmosys.work/d/abc", text)
+        self.assertLess(len(text), 1500)
+
+    def test_install_script_and_client_files_are_served(self):
+        with urllib.request.urlopen(
+            f"http://127.0.0.1:{self.port}/install.sh", timeout=5
+        ) as resp:
+            self.assertEqual(resp.status, 200)
+            script = resp.read().decode("utf-8")
+        self.assertIn("NOTIFY_API_TOKEN is required", script)
+        self.assertIn("notify_provision", script)
+        self.assertIn("/notify-api/v1/client/", script)
+
+        with urllib.request.urlopen(
+            f"http://127.0.0.1:{self.port}/notify-api/v1/client/notify_client.py",
+            timeout=5,
+        ) as resp:
+            self.assertEqual(resp.status, 200)
+            client_src = resp.read().decode("utf-8")
+        self.assertIn("class NotifyClient", client_src)
+
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            urllib.request.urlopen(
+                f"http://127.0.0.1:{self.port}/notify-api/v1/client/../app.py",
+                timeout=5,
+            )
+        self.assertEqual(caught.exception.code, 404)
+        caught.exception.close()
 
 
 if __name__ == "__main__":

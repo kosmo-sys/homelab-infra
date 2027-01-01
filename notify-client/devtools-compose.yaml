@@ -1,0 +1,25 @@
+services:
+  notify-client:
+    image: homelab/notify-client:latest
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: devtools-notify-client
+    restart: unless-stopped
+    env_file:
+      - .env.notify-client
+    environment:
+      NOTIFY_ROUTER_URL: https://plane.kosmosys.work
+      NOTIFY_CLIENT_NAME: devtools-ntfy-client
+      NOTIFY_CONFIG_SRC: /config/notify-client.yaml
+      NOTIFY_LOCAL_PORT: 18085
+    ports:
+      - "127.0.0.1:18085:18085"
+    extra_hosts:
+      - "plane.kosmosys.work:10.11.11.81"
+    volumes:
+      - notify_client_devtools:/var/lib/notify-client
+      - ./clients/devtools-ntfy-client.yaml:/config/notify-client.yaml:ro
+
+volumes:
+  notify_client_devtools:

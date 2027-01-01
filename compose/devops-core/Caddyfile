@@ -38,9 +38,31 @@ plane.kosmosys.work {
     remote_ip 10.11.11.82
   }
   handle @notify_api {
-    reverse_proxy notify-router:8085
+    reverse_proxy notify-router:8085 {
+      flush_interval -1
+    }
   }
   handle /notify-api/* {
+    respond "Forbidden" 403
+  }
+  @notify_install {
+    path /install.sh
+    remote_ip 10.11.11.82
+  }
+  handle @notify_install {
+    reverse_proxy notify-router:8085
+  }
+  handle /install.sh {
+    respond "Forbidden" 403
+  }
+  @plane_broker {
+    path /plane-broker/*
+    remote_ip 10.11.11.82
+  }
+  handle @plane_broker {
+    reverse_proxy notify-router:8085
+  }
+  handle /plane-broker/* {
     respond "Forbidden" 403
   }
   handle {

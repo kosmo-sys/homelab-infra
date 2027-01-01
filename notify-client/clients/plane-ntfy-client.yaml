@@ -1,0 +1,22 @@
+# Client embedded in the Plane CE consumer container.
+# Copy/provision into the container at /etc/notify-client/clients.d/plane-ntfy-client.yaml
+# (or as /etc/notify-client/notify-client.yaml for a single-client service).
+client:
+  name: plane-ntfy-client
+  router_url: http://notify-router:8085
+  state_path: /var/lib/notify-client/plane-ntfy-client/client-id
+  token_env: NOTIFY_API_TOKEN
+  allowed_http_hosts: []
+  poll_wait: 25
+  poll_fallback_seconds: 30
+  reconnect_seconds: 2
+  lease_seconds: 60
+  stream_timeout: 20
+
+actions:
+  # Example:
+  # approve-deploy:
+  #   type: webhook
+  #   url: https://hooks.kosmosys.work/deploy/approve
+  #   method: POST
+  #   timeout: 10

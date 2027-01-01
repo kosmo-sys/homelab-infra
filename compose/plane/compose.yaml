@@ -236,6 +236,25 @@ services:
       - /etc/localtime:/etc/localtime:ro
       - /usr/share/zoneinfo:/usr/share/zoneinfo:ro
 
+  notify-client:
+    image: homelab/notify-client:latest
+    build:
+      context: ../notify-client
+    container_name: plane-notify-client
+    restart: unless-stopped
+    env_file:
+      - .env.notify-client
+    environment:
+      TZ: America/Santiago
+      NOTIFY_ROUTER_URL: http://notify-router:8085
+      NOTIFY_CLIENT_NAME: plane-ntfy-client
+      NOTIFY_CONFIG_SRC: /config/notify-client.yaml
+    volumes:
+      - notify_client_plane:/var/lib/notify-client
+      - ../notify-client/clients/plane-ntfy-client.yaml:/config/notify-client.yaml:ro
+    networks:
+      - devops
+
   proxy:
     image: makeplane/plane-proxy:v1.5.3@sha256:8b363d89c35954f28974ea1c2c65de12102ffe92cda9bfa111dd28299454573a
     container_name: plane-proxy
@@ -271,6 +290,7 @@ volumes:
   rabbitmq_data:
   proxy_config:
   proxy_data:
+  notify_client_plane:
 
 networks:
   default:

@@ -1037,3 +1037,80 @@ Paso obligatorio en `dev-agents` (al migrar o al recrear la VM):
 sudo bash bootstrap/dev-agents-qa-resolver.sh
 ```
 Instala `qa-dns-proxy.py` en `127.0.0.1:53` (delante de `dnsmasq` en `127.0.0.1:5353`) para resolver `qa-<nombre>.kosmosys.work` hacia `10.11.11.83` sin afectar `<nombre>.kosmosys.work` ni `/etc/hosts`.
+
+## 30. Cliente `notify-router` en el contenedor consumidor (plugin tool-side)
+
+**Qué es:** el lado cliente del broker de interacciones. `notify-router` sigue siendo la fuente de verdad de interacciones, respuestas, `callback_id` y clientes registrados. El cliente vive dentro del contenedor que consume el servicio (por ejemplo `devops-ntfy-client` en `dev-agents`) y ejecuta funciones/acciones locales del tool.
+
+**Identidad y volumen persistente:**
+- `NOTIFY_API_TOKEN` es un único token plano en Infisical `platform-notifications/prod`; el cliente lo obtiene al levantar (variable/archivo de secreto del contenedor) y no se guarda en Git.
+- En el primer arranque el cliente llama `POST /notify-api/v1/clients/register` con su nombre declarado y el token; `notify-router` genera un UUID y devuelve `client_id = <nombre>-<uuid>`.
+- El `client_id` es la identidad no regenerable: se guarda en un volumen persistente del contenedor consumidor, por defecto `/var/lib/notify-client/client-id`. Si el contenedor se recrea con el mismo volumen, reutiliza el ID; si se pierde el volumen, debe registrarse de nuevo.
+- El `client_id` debe quedar en un archivo root-owned de solo lectura (`root:root 0444`) en el volumen; el servicio `notifier` lo lee, pero el tool no puede reemplazarlo. El YAML de acciones se instala `root:notifier 0640`: solo root lo edita, `notifier` lo lee y los agentes normales no pueden modificarlo.
+- La provisión se hace como root con `python3 -m notify_provision --config /etc/notify-client/notify-client.yaml`: crea el usuario sistema `notifier`, registra el cliente si no existe el `client_id`, escribe el ID root-only y ajusta permisos de config/token. El servicio `notify_agent` debe correr como `notifier` (rechaza root) y las acciones `command`/`webhook` se ejecutan como ese usuario.
+- Toda petición a `/notify-api/v1/*` envía `Authorization: Bearer <NOTIFY_API_TOKEN>` y `X-Notify-Client-Id: <client_id>`; `notify-router` solo devuelve interacciones/eventos de ese `client_id`.
+
+**Piezas versionadas:**
+- `compose/devops-core/notify-router/notify_agent.py`: `NotifyAgent` con registro inicial y persistencia de `client_id`, callbacks locales `callback_id -> función`, acciones allowlisted `webhook`/`command`, stream SSE, claim/ack/nack y fallback a long-poll `/responses/next`.
+- `compose/devops-core/notify-router/notify_client.py`: cliente HTTP base (`NotifyClient`) con `X-Notify-Client-Id`.
+- `bootstrap/dev-agents-notify-client.sh`: instala ambos módulos y, opcionalmente, guarda `NOTIFY_API_TOKEN`, `NOTIFY_ROUTER_URL` y `NOTIFY_CLIENT_NAME` con `--token-stdin` en `/etc/notify-client/notify.env`.
+
+**Acciones locales (mapper YAML):** el servicio del contenedor debe correr como usuario de bajos privilegios (sin root, sin sudo, sin Docker). Basta con escribir `/etc/notify-client/notify-client.yaml` (formato de ejemplo en `compose/devops-core/notify-router/notify-client.example.yaml`); `notify_config.py` lo valida y `NotifyAgent` registra cada entrada de `actions` como `callback_id` local. El token no se escribe en el YAML: usar `token_env` (default `NOTIFY_API_TOKEN`) o `token_file`. Para arrancar solo desde el YAML:
+
+```bash
+python3 -m notify_agent --config /etc/notify-client/notify-client.yaml
+```
+
+El adaptador también puede registrar callbacks Python con `build_agent_from_config(path, callbacks={...})`.
+
+**Varios clientes en un servicio:** usar un directorio root-owned `/etc/notify-client/clients.d/` con un YAML por cliente; el nombre del archivo debe ser `<client.name>.yaml` (ej. `plane-ntfy-client.yaml` con `client.name: plane-ntfy-client`) y cada `state_path` debe ser único (default `/var/lib/notify-client/<client-name>/client-id`). Provisión y arranque:
+
+```bash
+python3 -m notify_provision --config-dir /etc/notify-client/clients.d
+python3 -m notify_agent --config-dir /etc/notify-client/clients.d
+```
+
+**Acciones declarativas soportadas:**
+- `webhook`: solo `https`, host en `client.allowed_http_hosts`, `method` POST/PUT/PATCH, `timeout` y `headers` opcionales.
+- `command`: `argv` fijo, `shell=False`, timeout, stdin con el JSON de la respuesta y variables `NOTIFY_CLIENT_ID`/`NOTIFY_RESPONSE_ID`/`NOTIFY_CALLBACK_ID`; sin interpolación de comandos del servidor. Se ejecuta como `notifier`, nunca como root.
+
+**Instalación en `dev-agents` (si aplica):** `sudo bash bootstrap/dev-agents-notify-client.sh`; `--token-stdin` escribe `notify.env` (`NOTIFY_API_TOKEN`, `NOTIFY_CLIENT_NAME`, `NOTIFY_ROUTER_URL`) y `--config-stdin` escribe `notify-client.yaml`.
+
+**Instalación desde el servidor:** `notify-router` sirve `/install.sh` y `/notify-api/v1/client/*`. En un contenedor consumidor, como root y con el token en entorno:
+
+```bash
+curl -fsSL http://notify-router:8085/install.sh | \
+  NOTIFY_API_TOKEN=... NOTIFY_CLIENT_NAME=plane-ntfy-client NOTIFY_ROUTER_URL=http://notify-router:8085 bash
+```
+
+El script instala los módulos, conserva o crea el YAML y ejecuta `notify_provision`. La capa del contenedor es efímera: para persistir, montar volumen en `/var/lib/notify-client`, hornear/montar `/etc/notify-client` root-owned y ejecutar la instalación/provisión en el entrypoint root (o fijar UID/GID de `notifier` en la imagen).
+
+**Uso en el contenedor consumidor:** montar un volumen persistente en `/var/lib/notify-client`, inyectar `NOTIFY_API_TOKEN` (secreto de Infisical) y `NOTIFY_ROUTER_URL=https://plane.kosmosys.work`, incluir los módulos en la imagen o volumen de solo lectura, y arrancar el servicio con:
+
+```python
+import os
+from notify_agent import NotifyAgent
+
+agent = NotifyAgent(
+    "https://plane.kosmosys.work",
+    client_name="devops-ntfy-client",
+    token=os.environ["NOTIFY_API_TOKEN"],
+    state_path="/var/lib/notify-client/client-id",
+    actions={
+        "deploy-approve": {
+            "type": "webhook",
+            "url": "https://hooks.kosmosys.work/approve",
+            "timeout": 10,
+        },
+        "restart-service": {
+            "type": "command",
+            "argv": ["/usr/local/lib/notify-client/actions/restart-service.sh"],
+            "timeout": 30,
+        },
+    },
+    allowed_http_hosts=["hooks.kosmosys.work"],
+)
+agent.serve()
+```
+
+El callback/acción debe ser idempotente por `response_id`; si falla se `nack` y se reintenta con backoff. El token compartido debe tratarse como secreto de todos los clientes: el aislamiento normal es por `client_id` UUID, no por tokens separados.

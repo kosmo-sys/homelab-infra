@@ -1,0 +1,33 @@
+# notify-client action mapper config
+# Run: python3 -m notify_agent --config /etc/notify-client/notify-client.yaml
+# Secrets are not stored here; token_env/token_file points to the vault-provided token.
+
+client:
+  name: plane-ntfy-client
+  router_url: https://plane.kosmosys.work
+  state_path: /var/lib/notify-client/plane-ntfy-client/client-id
+  token_env: NOTIFY_API_TOKEN
+  # token_file: /run/credentials/notify-client.service/notify-api-token
+  allowed_http_hosts:
+    - hooks.kosmosys.work
+  poll_wait: 25
+  poll_fallback_seconds: 30
+  reconnect_seconds: 2
+  lease_seconds: 60
+  stream_timeout: 20
+
+actions:
+  approve-deploy:
+    type: webhook
+    url: https://hooks.kosmosys.work/deploy/approve
+    method: POST
+    timeout: 10
+    headers:
+      X-Notify-Source: plane-ntfy-client
+
+  restart-worker:
+    type: command
+    argv:
+      - /usr/local/lib/notify-client/actions/restart-worker.sh
+      - --graceful
+    timeout: 30
