@@ -1285,8 +1285,12 @@ class NotifyRouterTests(unittest.TestCase):
         self.assertEqual(post_req["method"], "POST")
         self.assertEqual(
             post_req["path"],
-            "/job/apps/job/demo/job/promote-prod/42/input/approve/proceedEmpty",
+            "/job/apps/job/demo/job/promote-prod/42/input/Approve/proceedEmpty",
         )
+        self.assertEqual(app.jenkins_input_id_for_url("approve"), "Approve")
+        self.assertEqual(app.jenkins_input_id_for_url("Approve"), "Approve")
+        self.assertEqual(app.jenkins_input_id_for_url("approveNow"), "ApproveNow")
+        self.assertEqual(app.jenkins_input_id_for_url("-approve"), "-approve")
         self.assertEqual(post_req["auth"], expected_auth)
         self.assertEqual(post_req["crumb"], "crumb-123")
         self.assertEqual(post_req["body"], "")

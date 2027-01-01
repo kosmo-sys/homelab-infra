@@ -1874,6 +1874,13 @@ class JenkinsError(RuntimeError):
     pass
 
 
+def jenkins_input_id_for_url(input_id: str) -> str:
+    # Pipeline InputStep.setId capitalizes the first ASCII lowercase letter.
+    if input_id and "a" <= input_id[0] <= "z":
+        return input_id[0].upper() + input_id[1:]
+    return input_id
+
+
 class JenkinsClient:
     def __init__(self, base_url: str, user: str, token: str, timeout: float = 10.0):
         self.base_url = base_url.rstrip("/")
@@ -1952,7 +1959,7 @@ class JenkinsClient:
         )
         path = (
             f"{job_path}/{build_number}/input/"
-            f"{urllib.parse.quote(input_id, safe='')}/proceedEmpty"
+            f"{urllib.parse.quote(jenkins_input_id_for_url(input_id), safe='')}/proceedEmpty"
         )
         status, body = self._request("POST", path, b"")
         if status == 200:
