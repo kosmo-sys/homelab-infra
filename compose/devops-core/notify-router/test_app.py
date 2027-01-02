@@ -110,6 +110,11 @@ class FakeJenkinsHandler(BaseHTTPRequestHandler):
             "auth": self.headers.get("Authorization"),
             "crumb": self.headers.get("Jenkins-Crumb"),
         })
+        responses = getattr(self.server, "responses", {})
+        if self.path in responses:
+            status, payload = responses[self.path]
+            self._send_json(status, payload)
+            return
         if self.path == "/crumbIssuer/api/json":
             self._send_json(200, {
                 "crumbRequestField": "Jenkins-Crumb",
@@ -1527,6 +1532,146 @@ class NotifyRouterTests(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("HTTP 403", message)
         self.assertNotIn(token, message)
+
+    def test_bootstrap_status_endpoint_maps_queue_and_build_states(self):
+        fake = ThreadingHTTPServer(("127.0.0.1", 0), FakeJenkinsHandler)
+        fake.requests = []
+        fake.mode = "ok"
+        fake.responses = {}
+        fake_port = fake.server_address[1]
+        fake_thread = threading.Thread(
+            target=fake.serve_forever,
+            kwargs={"poll_interval": 0.05},
+            daemon=True,
+        )
+        fake_thread.start()
+        self.addCleanup(fake.server_close)
+        self.addCleanup(fake_thread.join, 5)
+        self.addCleanup(fake.shutdown)
+
+        self.secrets.update({
+            "JENKINS_API_USER": "notify-router",
+            "JENKINS_API_TOKEN": "jenkins-status-secret",
+        })
+        app.JENKINS_INTERNAL_URL = f"http://127.0.0.1:{fake_port}"
+        queue_path = "/queue/item/786/api/json"
+        build_path = "/job/infra-scaffold/41/api/json"
+        task = {"url": "https://jenkins.kosmosys.work/job/infra-scaffold/"}
+        build_url = "https://jenkins.kosmosys.work/job/infra-scaffold/41/"
+
+        fake.responses[queue_path] = (200, {
+            "id": 786,
+            "task": task,
+            "why": "In progress",
+            "executable": None,
+        })
+        status, body = self.http_request("GET", "/plane-broker/v1/bootstrap/786")
+        self.assertEqual(status, 200)
+        self.assertEqual(body["status"], "queued")
+        self.assertEqual(body["phase"], "A")
+        self.assertIn("In progress", body["message"])
+
+        fake.responses[queue_path] = (200, {
+            "id": 786,
+            "task": task,
+            "executable": {"number": 41, "url": build_url},
+        })
+        fake.responses[build_path] = (200, {
+            "building": True,
+            "description": "awaiting_approval",
+            "result": None,
+            "url": build_url,
+        })
+        status, body = self.http_request("GET", "/plane-broker/v1/bootstrap/786")
+        self.assertEqual(status, 200)
+        self.assertEqual(body["status"], "awaiting_approval")
+        self.assertEqual(body["build_url"], build_url)
+
+        fake.responses[build_path] = (200, {
+            "building": True,
+            "description": "repo_ready",
+            "result": None,
+            "url": build_url,
+        })
+        status, body = self.http_request("GET", "/plane-broker/v1/bootstrap/786")
+        self.assertEqual(status, 200)
+        self.assertEqual(body["status"], "phase_a_ready")
+        self.assertEqual(body["phase"], "B")
+
+        fake.responses[build_path] = (200, {
+            "building": False,
+            "description": "repo_ready",
+            "result": "SUCCESS",
+            "url": build_url,
+        })
+        status, body = self.http_request("GET", "/plane-broker/v1/bootstrap/786")
+        self.assertEqual(status, 200)
+        self.assertEqual(body["status"], "ready")
+        self.assertEqual(body["phase"], "B")
+
+        fake.responses[build_path] = (200, {
+            "building": False,
+            "description": "repo_ready",
+            "result": "FAILURE",
+            "url": build_url,
+        })
+        status, body = self.http_request("GET", "/plane-broker/v1/bootstrap/786")
+        self.assertEqual(status, 200)
+        self.assertEqual(body["status"], "failed")
+        self.assertEqual(body["phase"], "B")
+        self.assertIn("VM Prod", body["message"])
+
+        fake.responses[queue_path] = (200, {
+            "id": 786,
+            "task": {"url": "https://jenkins.kosmosys.work/job/other/"},
+            "executable": {"number": 41, "url": build_url},
+        })
+        status, _ = self.http_request("GET", "/plane-broker/v1/bootstrap/786")
+        self.assertEqual(status, 404)
+
+    def test_bootstrap_status_falls_back_to_recent_builds_by_queue_id(self):
+        fake = ThreadingHTTPServer(("127.0.0.1", 0), FakeJenkinsHandler)
+        fake.requests = []
+        fake.mode = "ok"
+        fake.responses = {}
+        fake_port = fake.server_address[1]
+        fake_thread = threading.Thread(
+            target=fake.serve_forever,
+            kwargs={"poll_interval": 0.05},
+            daemon=True,
+        )
+        fake_thread.start()
+        self.addCleanup(fake.server_close)
+        self.addCleanup(fake_thread.join, 5)
+        self.addCleanup(fake.shutdown)
+
+        self.secrets.update({
+            "JENKINS_API_USER": "notify-router",
+            "JENKINS_API_TOKEN": "jenkins-status-secret",
+        })
+        app.JENKINS_INTERNAL_URL = f"http://127.0.0.1:{fake_port}"
+        tree = urllib.parse.quote(
+            "builds[number,url,queueId,building,result,description]{0,30}", safe=""
+        )
+        fake.responses["/job/infra-scaffold/api/json?tree=" + tree] = (200, {
+            "builds": [{
+                "number": 41,
+                "url": "https://jenkins.kosmosys.work/job/infra-scaffold/41/",
+                "queueId": 786,
+                "building": False,
+                "result": "SUCCESS",
+                "description": "repo_ready",
+            }],
+        })
+        status, body = self.http_request("GET", "/plane-broker/v1/bootstrap/786")
+        self.assertEqual(status, 200)
+        self.assertEqual(body["status"], "ready")
+        self.assertEqual(body["build_url"], "https://jenkins.kosmosys.work/job/infra-scaffold/41/")
+
+        self.secrets.update({"JENKINS_API_USER": "", "JENKINS_API_TOKEN": ""})
+        status, body = self.http_request("GET", "/plane-broker/v1/bootstrap/786")
+        self.assertEqual(status, 503)
+        self.assertIn("not configured", body["error"])
 
     def test_interactions_api_choice_flow_claim_ack_and_auth(self):
         payload = {

@@ -12,6 +12,7 @@ Routes:
   POST /plane-broker/v1/ci-alert/comment  (policy-controlled Plane comments for agents/CI-Fast)
   POST /plane-broker/v1/tickets/ensure    (agent ticket lookup/create in the project's Plane project)
   POST /plane-broker/v1/tickets/start     (agent ticket claim: unstarted -> In Progress)
+  GET  /plane-broker/v1/bootstrap/<queue_id> (devtools create-project status from Jenkins)
   GET  /notify-api/v1/interactions
   GET  /notify-api/v1/interactions/<request_id>
   GET  /notify-api/v1/events
@@ -129,6 +130,8 @@ PLANE_BROKER_COMMENT_PATH = "/plane-broker/v1/ci-alert/comment"
 PLANE_BROKER_PATH = PLANE_BROKER_COMMENT_PATH
 PLANE_BROKER_TICKET_ENSURE_PATH = "/plane-broker/v1/tickets/ensure"
 PLANE_BROKER_TICKET_START_PATH = "/plane-broker/v1/tickets/start"
+BOOTSTRAP_STATUS_RE = re.compile(r"^/plane-broker/v1/bootstrap/([0-9]{1,12})/?$")
+BOOTSTRAP_JOB_NAME = "infra-scaffold"
 PLANE_TICKET_TITLE_MAX = 200
 PLANE_TICKET_DESCRIPTION_MAX = 2000
 PLANE_BROKER_TICKET_LOCK = threading.Lock()
@@ -2219,6 +2222,18 @@ class JenkinsClient:
         except Exception as exc:
             raise JenkinsError(_redact(f"{type(exc).__name__}: {exc}")[:300]) from None
 
+    def get_json(self, path: str):
+        status, body = self._request("GET", path)
+        if status != 200:
+            return status, None
+        try:
+            data = json.loads(body)
+        except Exception:
+            raise JenkinsError("Jenkins returned invalid JSON")
+        if not isinstance(data, dict):
+            raise JenkinsError("Jenkins returned unexpected JSON")
+        return 200, data
+
     def fetch_crumb(self) -> None:
         status, body = self._request("GET", "/crumbIssuer/api/json")
         if status == 200:
@@ -2267,6 +2282,147 @@ class JenkinsClient:
         if excerpt:
             message += f": {excerpt}"
         return False, message
+
+
+def _bootstrap_status_from_build(build: dict) -> tuple[int, dict]:
+    if not isinstance(build, dict):
+        return 502, {"error": "Jenkins returned invalid build data"}
+    building = bool(build.get("building"))
+    result = str(build.get("result") or "").strip().upper()
+    description = str(build.get("description") or "").strip()
+    desc = description.lower()
+    build_url = str(build.get("url") or "").strip()
+    body = {"status": "running", "phase": "A", "message": "infra-scaffold en ejecucion"}
+    if build_url:
+        body["build_url"] = build_url
+
+    if building:
+        if desc == "awaiting_approval":
+            body.update({
+                "status": "awaiting_approval",
+                "phase": "A",
+                "message": "Esperando aprobacion humana en Jenkins/Telegram",
+            })
+        elif desc == "repo_ready":
+            body.update({
+                "status": "phase_a_ready",
+                "phase": "B",
+                "message": "Plane, repositorio y jobs listos; VM Prod en aprovisionamiento",
+            })
+        elif desc == "scaffolding":
+            body.update({
+                "status": "running",
+                "phase": "A",
+                "message": "Creando proyecto Plane, repositorio GitLab y jobs de Jenkins",
+            })
+        return 200, body
+
+    if result == "SUCCESS":
+        body.update({
+            "status": "ready",
+            "phase": "B",
+            "message": "Proyecto, repositorio y VM Prod listos",
+        })
+        return 200, body
+    if result in ("FAILURE", "UNSTABLE", "ABORTED", "NOT_BUILT"):
+        phase = "B" if desc == "repo_ready" else "A"
+        body.update({
+            "status": "failed",
+            "phase": phase,
+            "message": f"infra-scaffold termino con resultado {result}",
+        })
+        if desc == "repo_ready":
+            body["message"] = (
+                "Repositorio listo, pero el aprovisionamiento de la VM Prod fallo "
+                f"({result}); revisa el build"
+            )
+        return 200, body
+    return 200, body
+
+
+def _jenkins_task_is_scaffold(task: dict) -> bool:
+    if not isinstance(task, dict):
+        return True
+    raw_url = str(task.get("url") or "").strip()
+    if not raw_url:
+        return True
+    path = urllib.parse.urlparse(raw_url).path.strip("/")
+    return path == f"job/{BOOTSTRAP_JOB_NAME}"
+
+
+def _find_bootstrap_build_by_queue(client: "JenkinsClient", queue_id: str):
+    tree = urllib.parse.quote(
+        "builds[number,url,queueId,building,result,description]{0,30}", safe=""
+    )
+    status, data = client.get_json(
+        f"/job/{BOOTSTRAP_JOB_NAME}/api/json?tree={tree}"
+    )
+    if status != 200 or not isinstance(data, dict):
+        return None
+    builds = data.get("builds")
+    if not isinstance(builds, list):
+        return None
+    for build in builds:
+        if isinstance(build, dict) and str(build.get("queueId") or "") == str(queue_id):
+            return build
+    return None
+
+
+def bootstrap_status_for_queue(queue_id: str) -> tuple[int, dict]:
+    """Return devtools create-project status for a Jenkins queue id.
+
+    The GET route is exposed only to dev-agents by Caddy (remote_ip 10.11.11.82).
+    It never returns Jenkins credentials or arbitrary job data.
+    """
+    user = current_setting("jenkins_api_user")
+    token = current_setting("jenkins_api_token")
+    if not user or not token:
+        return 503, {"error": "Jenkins credentials not configured"}
+    try:
+        client = JenkinsClient(JENKINS_INTERNAL_URL, user, token, timeout=10.0)
+        status, item = client.get_json(f"/queue/item/{queue_id}/api/json")
+        if status in (401, 403):
+            return 502, {"error": "Jenkins authentication rejected"}
+        if status == 404:
+            build = _find_bootstrap_build_by_queue(client, queue_id)
+            if build is None:
+                return 404, {"error": "bootstrap job not found"}
+            return _bootstrap_status_from_build(build)
+        if status != 200 or not isinstance(item, dict):
+            return 502, {"error": f"Jenkins queue lookup HTTP {status}"}
+        if not _jenkins_task_is_scaffold(item.get("task") or {}):
+            return 404, {"error": "queue item does not belong to infra-scaffold"}
+        if item.get("cancelled"):
+            return 200, {
+                "status": "failed",
+                "phase": "A",
+                "message": "Solicitud cancelada antes de ejecutarse",
+            }
+        executable = item.get("executable")
+        build_number = None
+        if isinstance(executable, dict) and executable.get("number") is not None:
+            raw_number = str(executable.get("number")).strip()
+            if raw_number.isdigit():
+                build_number = raw_number
+        if build_number:
+            bstatus, build = client.get_json(
+                f"/job/{BOOTSTRAP_JOB_NAME}/{build_number}/api/json"
+            )
+            if bstatus == 200 and isinstance(build, dict):
+                return _bootstrap_status_from_build(build)
+            if bstatus in (401, 403):
+                return 502, {"error": "Jenkins authentication rejected"}
+            if bstatus != 404:
+                return 502, {"error": f"Jenkins build lookup HTTP {bstatus}"}
+        why = str(item.get("why") or "").strip()
+        message = why[:300] if why else "En cola de Jenkins"
+        return 200, {
+            "status": "queued",
+            "phase": "A",
+            "message": message,
+        }
+    except JenkinsError as exc:
+        return 502, {"error": _redact(str(exc))[:300]}
 
 
 def execute_jenkins_action(action_record: dict):
@@ -3348,6 +3504,12 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/health":
             self._health()
+            return
+
+        m = BOOTSTRAP_STATUS_RE.fullmatch(path)
+        if m:
+            status, body = bootstrap_status_for_queue(m.group(1))
+            self._reply(status, body)
             return
 
         if path == "/_ro/health":
